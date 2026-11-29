@@ -12,6 +12,7 @@ import { cn } from "@/lib/utils";
 function state(f: Feedback): { label: string; tone: string; Icon: typeof CheckCircle2; detail?: string } {
   if (f.status === "pending") return { label: "Queued", tone: "text-muted-foreground", Icon: CircleDashed, detail: "Picked up at the factory's next check of the pull request." };
   if (f.status === "applying") return { label: "Working on it", tone: "text-run", Icon: Loader2 };
+  if (f.status === "asked") return { label: "Waiting for an answer", tone: "text-loop", Icon: CircleDashed, detail: f.note ?? undefined };
   if (f.status === "ignored") return { label: "Not applied", tone: "text-muted-foreground", Icon: XCircle, detail: f.note ?? undefined };
   const note = f.note ?? "Done";
   if (note.startsWith("Not changed: ")) return { label: "Declined", tone: "text-loop", Icon: XCircle, detail: note.slice("Not changed: ".length) };

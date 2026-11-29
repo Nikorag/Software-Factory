@@ -122,7 +122,7 @@ export const prFeedback = sqliteTable(
     line: integer("line"),
     url: text("url"),
     // pending: waiting to be picked up; applying: sent to remediation; done: pushed (note = what happened); ignored: not acted on (note = why)
-    status: text("status", { enum: ["pending", "applying", "done", "ignored"] }).notNull().default("pending"),
+    status: text("status", { enum: ["pending", "applying", "done", "ignored", "asked"] }).notNull().default("pending"),
     note: text("note"),
     createdAt: ts("created_at").notNull().default(now),
     updatedAt: ts("updated_at").notNull().default(now),

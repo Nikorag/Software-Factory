@@ -205,8 +205,67 @@ describe.skipIf(!sandboxAvailable())("iterating on a raised pull request", () =>
       expect(h.github.replies[0]!.body).toContain("Do you want UTC or local time here?");
       expect(sh(origin(h), "rev-parse", "factory/JAM-1")).toBe(pushed);
       expect(decisionKinds(h)).toContain("remediation.unclear");
-      expect(fb(h)[0]!.status).toBe("applying"); // not done: nothing was pushed
+      expect(fb(h)[0]).toMatchObject({ status: "asked", note: "Do you want UTC or local time here?" }); // not done: nothing was pushed
     });
+
+    it("acknowledgements are not requests: a trusted 'Thanks!' reply on a thread and a COMMENTED 'LGTM' summary start nothing and spend no cycle", async () => {
+      const h = await harness({ timing: FAST });
+      await until(h, () => job(h).stage === "MERGING");
+      const passes = impl(h).length, cycles = job(h).remediationAttempts;
+      h.github.inlineReview("Thanks!", { id: "rc:61", parent: "rc:60" });
+      h.github.reviewSummary("LGTM", { id: "rv:62", state: "COMMENTED" });
+      for (let i = 0; i < 8; i++) { await h.engine.tick(); await sleep(20); }
+      expect(impl(h).length).toBe(passes);
+      expect(h.stages()).not.toContain("REVIEW_FEEDBACK");
+      expect(job(h).remediationAttempts).toBe(cycles);
+      expect(fb(h)).toHaveLength(0);
+      expect(h.github.comments.some((c) => c.startsWith("**On it.**"))).toBe(false);
+    });
+
+    it("a review fix left applying never rides a command's no-cycle hop: it goes through REVIEW_FEEDBACK and spends a cycle", async () => {
+      const h = await harness({ timing: FAST });
+      await until(h, () => job(h).stage === "MERGING");
+      const cycles = job(h).remediationAttempts;
+      let n = 0;
+      h.claude.b.remediate = (cwd) => write(cwd, "src/due.js", `${FIXED}// pass ${++n}\n`);
+      h.claude.b.remediation = () => ({ accepted: ["feedback:1", "feedback:2"], rejected: [], unclear: [], summary: `pass ${n}` });
+      h.ctx.handle.db.insert(prFeedback).values({ jobId: job(h).id, source: "review", author: "sam", externalId: "rc:60", body: "tidy this", path: "src/due.js", line: 1, status: "applying" }).run();
+      h.github.humanComments("/software-factory add a comment", { id: "ic:70" });
+      await until(h, () => fb(h).length === 2 && fb(h).every((f) => f.status === "done") && job(h).stage === "MERGING", 300);
+      expect(fb(h).map((f) => f.status)).toEqual(["done", "done"]);
+      expect(h.stages()).toContain("REVIEW_FEEDBACK");
+      expect(job(h).remediationAttempts).toBe(cycles + 1); // only the review fix spent one
+      const first = impl(h).find((r) => r.prompt.includes("feedback:2"))!;
+      expect(first.prompt).not.toContain("feedback:1"); // the command's directed hop carried the command alone
+    }, 120_000);
+
+    it("a question stays with its request: not re-sent by a job-page request, and a reviewer's reply on the thread is linked to it and queues it again", async () => {
+      const h = await harness({ timing: FAST });
+      await until(h, () => job(h).stage === "MERGING");
+      const cycles = job(h).remediationAttempts;
+      let asked = false, n = 0;
+      h.claude.b.remediate = (cwd) => write(cwd, "src/due.js", `${FIXED}// pass ${++n}\n`);
+      h.claude.b.remediation = () => asked
+        ? { accepted: n ? [`feedback:${n === 1 ? 2 : 1}`] : [], rejected: [], unclear: [], summary: "done" }
+        : (asked = true, { accepted: [], rejected: [], unclear: [{ id: "feedback:1", question: "Do you want UTC or local time here?" }], summary: "needs an answer" });
+      h.github.inlineReview("make this work like the other one", { id: "rc:40" });
+      await until(h, () => job(h).stage === "NEEDS_ATTENTION");
+      expect(fb(h)[0]).toMatchObject({ status: "asked", note: "Do you want UTC or local time here?" });
+
+      requestChanges(h.ctx.handle.db, job(h).id, "Also add a docstring", "dashboard");
+      await until(h, () => fb(h)[1]?.status === "done" && job(h).stage === "MERGING", 300);
+      expect(impl(h).at(-1)!.prompt).toContain("feedback:2");
+      expect(impl(h).at(-1)!.prompt).not.toContain("feedback:1");
+      expect(fb(h)[0]!.status).toBe("asked"); // still waiting: nothing re-asked
+
+      h.github.humanComments("Use UTC", { id: "ic:900", parent: "rc:40", author: "sam", association: "COLLABORATOR" });
+      await until(h, () => fb(h)[0]?.status === "done" && job(h).stage === "MERGING", 300);
+      expect(impl(h).at(-1)!.prompt).toContain("Answer from @sam: Use UTC");
+      expect(impl(h).at(-1)!.prompt).toContain("Do you want UTC or local time here?");
+      expect(fb(h).find((f) => f.externalId === "ic:900")).toMatchObject({ status: "ignored", note: "answer to request #1" });
+      expect(job(h).remediationAttempts).toBe(cycles + 1);
+      expect(decisionKinds(h)).toContain("feedback.answered");
+    }, 120_000);
 
     it("review-feedback fixes share the fix-cycle cap: the fix after the cap stops the job with the usual exhaustion message", async () => {
       const h = await harness({ timing: FAST });

@@ -57,6 +57,15 @@ export function setFeedbackStatus(db: FactoryDb, ids: number[], status: Feedback
   }
 }
 
+/** A question asked on a request is outstanding: the row waits (status `asked`, note = the question) and is not re-sent until answered. */
+export const askedFeedback = (db: FactoryDb, jobId: string) => withStatus(db, jobId, "asked");
+
+/** A reviewer answered the question on this request's thread: the answer joins the request and it is queued again. */
+export function answerFeedback(db: FactoryDb, row: FeedbackRow, author: string, answer: string): void {
+  const body = `${row.body}\n\nYou asked: ${row.note ?? ""}\nAnswer from @${author}: ${answer}`.slice(0, MAX_FEEDBACK);
+  db.update(prFeedback).set({ body, status: "pending", note: null, updatedAt: new Date() }).where(eq(prFeedback.id, row.id)).run();
+}
+
 /** Anything still queued or in progress will not be applied (the PR was merged or closed first). */
 export function dropOpenFeedback(db: FactoryDb, jobId: string, why: string): number {
   const open = db.select({ id: prFeedback.id }).from(prFeedback).where(and(eq(prFeedback.jobId, jobId), inArray(prFeedback.status, ["pending", "applying"]))).all().map((r) => r.id);

@@ -18,7 +18,7 @@ import { latestPlan, planExcerpt, type StoredPlan } from "../planning/plan.js";
 import type { PlanningMode, ProjectConfig } from "../config/schema.js";
 import { createConflictHandler, DEFAULT_MAX_CONFLICT_RESOLUTIONS } from "./conflicts.js";
 import type { GitHubClient } from "../github/client.js";
-import { feedbackIdOf, listFeedback, replyOnThread } from "../core/feedback.js";
+import { feedbackFindingId, feedbackIdOf, listFeedback, replyOnThread, setFeedbackStatus } from "../core/feedback.js";
 import { repoSlug } from "../delivery/handlers.js";
 import { ClaudeReview, CodeReview, Converge, DirectResult, FailureSummary, FinalReview, ImplRemediation, ImplementResult, SecurityReview } from "./schemas.js";
 import { scanHistoryForSecrets } from "./secrets.js";
@@ -424,7 +424,10 @@ export function createImplementationHandlers(d: ImplDeps) {
   const remediation: StageHandler = async (ctx) => {
     const p = await prepare(ctx.job);
     if (!p.ok) return p.stop;
-    const findings = latestFindings(ctx.job.id) as Finding[];
+    const waiting = new Set(listFeedback(d.db, ctx.job.id).filter((f) => f.status === "asked").map((f) => feedbackFindingId(f.id)));
+    const all = latestFindings(ctx.job.id) as Finding[];
+    const findings = all.filter((f) => !waiting.has(f.id)); // a question is outstanding on these: never re-ask
+    if (findings.length === 0 && all.length > 0) return { kind: "needs_attention", reason: `Waiting for an answer on ${[...waiting].join(", ")}: reply on the thread, then resume the job.` };
     if (findings.length === 0) return { kind: "ok", output: { note: "no blocking findings to remediate" } };
     const early = await secretStop(p.cwd, p.info.base); // no agent run can fix a secret already in history
     if (early) return early;
@@ -452,8 +455,10 @@ export function createImplementationHandlers(d: ImplDeps) {
     const unclear = r.data!.unclear;
     if (unclear.length) {
       for (const u of unclear) record(ctx.job.id, "remediation.unclear", u.id, u.question);
+      // The question stays with the request (status `asked`): it is not re-sent until a trusted reviewer answers on the thread.
+      for (const u of unclear) { const fid = feedbackIdOf(u.id); if (fid !== undefined) setFeedbackStatus(d.db, [fid], "asked", u.question); }
       await askOnThreads(ctx.job.id, project, unclear);
-      return { kind: "needs_attention", reason: `The implementer cannot act on ${unclear.map((u) => u.id).join(", ")} without an answer; nothing was pushed. The question${unclear.length === 1 ? " was" : "s were"} posted on the pull request.\n\n${unclear.map((u) => `- ${u.id}: ${u.question}`).join("\n")}\n\nAnswer here (or fix the conflict), then the job resumes.` };
+      return { kind: "needs_attention", reason: `The implementer cannot act on ${unclear.map((u) => u.id).join(", ")} without an answer; nothing was pushed. The question${unclear.length === 1 ? " was" : "s were"} posted on the pull request.\n\n${unclear.map((u) => `- ${u.id}: ${u.question}`).join("\n")}\n\nA maintainer answers by replying on the thread; then resume the job and it picks the answer up.` };
     }
     const after = await head(p.cwd);
     // Nothing changed and nothing was settled: another test-and-review cycle would see exactly the same thing. Retry this step,

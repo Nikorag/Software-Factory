@@ -55,7 +55,7 @@ export interface PermissionRequest {
 }
 export interface Feedback {
   id: number; source: "dashboard" | "github" | "review"; author: string; body: string; path: string | null; line: number | null; url: string | null;
-  status: "pending" | "applying" | "done" | "ignored"; note: string | null; at: number | null; updatedAt: number | null;
+  status: "pending" | "applying" | "done" | "ignored" | "asked"; note: string | null; at: number | null; updatedAt: number | null;
 }
 export interface Project {
   host?: "github" | "bitbucket"; bitbucketRepo?: string | null; bitbucketCredential?: string;

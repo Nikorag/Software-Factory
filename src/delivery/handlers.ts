@@ -15,7 +15,7 @@ import { WorktreeError } from "../repo/worktrees.js";
 import { conflictAttempts, DEFAULT_MAX_CONFLICT_RESOLUTIONS } from "../implement/conflicts.js";
 import { deferrals, openTasks, triage } from "../implement/history.js";
 import { readSpecBundle } from "../speckit/artifacts.js";
-import { addFeedback, applyingFeedback, asFinding, COMMANDS, dropOpenFeedback, feedbackFindingId, isThreaded, isTrusted, parseCommand, pendingFeedback, quote, replyOnThread, setFeedbackStatus, UNDETERMINED, type FeedbackRow } from "../core/feedback.js";
+import { addFeedback, applyingFeedback, answerFeedback, askedFeedback, asFinding, COMMANDS, dropOpenFeedback, feedbackFindingId, isThreaded, isTrusted, parseCommand, pendingFeedback, quote, replyOnThread, setFeedbackStatus, UNDETERMINED, type FeedbackRow } from "../core/feedback.js";
 
 export interface DeliveryTiming { ciPollMs: number; ciMaxMs: number; noCiGraceMs: number; mergePollMs: number; mergeMaxMs: number }
 // mergePollMs is also how quickly a `/software-factory` PR comment is noticed while the PR waits for a human (a request from the job page wakes the job at once).
@@ -145,9 +145,23 @@ export function createDeliveryHandlers(d: DeliveryDeps) {
     if (used >= max) return { kind: "needs_attention", reason: `The pull request has merge conflicts with ${pr.baseRefName} (${pr.url}) and ${used} automatic resolution(s) did not settle it. A human must resolve them (the factory never force-pushes).` };
     return { kind: "remediate", to: "CONFLICT_RESOLUTION", reason: `merge conflicts with ${pr.baseRefName} (${pr.url})`, output: { pr: pr.url, base: pr.baseRefName, attempt: used + 1, of: max } };
   };
-  /** Inline review comments and the summaries of reviews that ask for something (an approval or a dismissal is not a request). */
+  /**
+   * Which trusted comments are requests: an inline comment that starts a thread (replies are conversation: "Thanks!", follow-ups, answers),
+   * and the summary of a review that asks for changes. Approvals, plain COMMENTED summaries and dismissals are not requests; to ask for
+   * something in those, use a `/software-factory` command.
+   */
   const isReviewComment = (c: PrComment): boolean =>
-    c.body.trim() !== "" && (c.id.startsWith("rc:") || (c.id.startsWith("rv:") && !["APPROVED", "DISMISSED", "PENDING"].includes((c.state ?? "").toUpperCase())));
+    c.body.trim() !== "" && ((c.id.startsWith("rc:") && !c.parent) || (c.id.startsWith("rv:") && (c.state ?? "").toUpperCase() === "CHANGES_REQUESTED"));
+  /** A trusted reply on the thread of a request the factory asked about is the answer: it joins the request, which is queued again. */
+  const collectAnswer = (jobId: string, c: PrComment): boolean => {
+    if (!c.parent || !isTrusted(c.association)) return false;
+    const row = askedFeedback(d.db, jobId).find((f) => f.externalId === c.parent);
+    if (!row) return false;
+    if (!addFeedback(d.db, jobId, { source: "review", author: c.author, externalId: c.id, body: c.body, path: c.path, line: c.line, url: c.url, status: "ignored", note: `answer to request #${row.id}` })) return true;
+    answerFeedback(d.db, row, c.author, c.body);
+    record(jobId, "feedback.answered", `@${c.author} answered the question on request #${row.id}`, c.body.slice(0, 1500));
+    return true;
+  };
   /**
    * A reviewer's inline comment or review summary. Only people with write access are acted on (the same gate as commands). Anyone else is
    * recorded as ignored, with the reason, and never reaches REMEDIATION. When the host cannot say whether the commenter has write access
@@ -178,6 +192,7 @@ export function createDeliveryHandlers(d: DeliveryDeps) {
     const reply = async (body: string) => { try { await gh.commentOnPr(repo, number, body); } catch { /* the request is still recorded */ } };
     for (const c of list) {
       if (c.body.includes(FACTORY_MARK)) continue; // the factory's own reply on a thread
+      if (collectAnswer(jobId, c)) continue;
       const text = parseCommand(c.body);
       if (text === null) {
         if (isReviewComment(c)) await collectReview(gh, repo, number, jobId, c);
@@ -213,8 +228,11 @@ export function createDeliveryHandlers(d: DeliveryDeps) {
     // Commands and job-page requests go first, exactly as before. Reviewers' comments wait for their own pass (REVIEW_FEEDBACK), which spends a fix cycle.
     const direct = [...applying, ...all].some((f) => f.source !== "review");
     if (!direct) return reviewHop(gh, repo, number, jobId, applying, all);
+    // Review rows never ride this directed (no-cycle) hop: any already sent go back to the queue, so they take the REVIEW_FEEDBACK route
+    // (and spend their cycle) on a later hop, and the push for these requests cannot mark them done.
+    setFeedbackStatus(d.db, applying.filter((f) => f.source === "review").map((f) => f.id), "pending");
     const fresh = all.filter((f) => f.source !== "review");
-    const todo = [...applying, ...fresh];
+    const todo = [...applying.filter((f) => f.source !== "review"), ...fresh];
     setFeedbackStatus(d.db, fresh.map((f) => f.id), "applying");
     if (fresh.length) {
       try { await gh.commentOnPr(repo, number, `**On it.** The Software Factory picked up ${fresh.length === 1 ? "this request" : `${fresh.length} requests`} and will push an update to this pull request:\n\n${fresh.map(quote).join("\n\n")}`); } catch { /* acknowledging is a courtesy */ }
