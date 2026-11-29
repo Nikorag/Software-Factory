@@ -18,7 +18,7 @@ import { latestPlan, planExcerpt, type StoredPlan } from "../planning/plan.js";
 import type { PlanningMode, ProjectConfig } from "../config/schema.js";
 import { createConflictHandler, DEFAULT_MAX_CONFLICT_RESOLUTIONS } from "./conflicts.js";
 import type { GitHubClient } from "../github/client.js";
-import { feedbackFindingId, feedbackIdOf, listFeedback, replyOnThread, setFeedbackStatus } from "../core/feedback.js";
+import { asFinding, feedbackFindingId, feedbackIdOf, isThreaded, listFeedback, replyOnThread, setFeedbackStatus } from "../core/feedback.js";
 import { repoSlug } from "../delivery/handlers.js";
 import { ClaudeReview, CodeReview, Converge, DirectResult, FailureSummary, FinalReview, ImplRemediation, ImplementResult, SecurityReview } from "./schemas.js";
 import { scanHistoryForSecrets } from "./secrets.js";
@@ -416,7 +416,7 @@ export function createImplementationHandlers(d: ImplDeps) {
       for (const q of questions) {
         const fid = feedbackIdOf(q.id);
         const row = fid === undefined ? undefined : rows.find((x) => x.id === fid);
-        if (row) await replyOnThread(gh, repo, number, row, `**Question before changing this:** ${q.question}\n\nThe Software Factory has stopped and nothing has been pushed. A maintainer can answer it in the factory's job page.`);
+        if (row) await replyOnThread(gh, repo, number, row, `**Question before changing this:** ${q.question}\n\nThe Software Factory has stopped and nothing has been pushed. ${isThreaded(row.externalId) && row.source === "review" ? "A maintainer can answer by replying on this thread." : "A maintainer can answer by repeating the request with the answer, as a `/software-factory` comment or on the factory's job page."}`);
       }
     } catch { /* the question is also in the job's reason */ }
   };
@@ -424,10 +424,19 @@ export function createImplementationHandlers(d: ImplDeps) {
   const remediation: StageHandler = async (ctx) => {
     const p = await prepare(ctx.job);
     if (!p.ok) return p.stop;
-    const waiting = new Set(listFeedback(d.db, ctx.job.id).filter((f) => f.status === "asked").map((f) => feedbackFindingId(f.id)));
-    const all = latestFindings(ctx.job.id) as Finding[];
-    const findings = all.filter((f) => !waiting.has(f.id)); // a question is outstanding on these: never re-ask
-    if (findings.length === 0 && all.length > 0) return { kind: "needs_attention", reason: `Waiting for an answer on ${[...waiting].join(", ")}: reply on the thread, then resume the job.` };
+    const rows = listFeedback(d.db, ctx.job.id);
+    // A question is outstanding (asked) or was closed without a way to answer it (ignored): never re-ask these.
+    const waiting = new Set(rows.filter((f) => f.status === "asked" || f.status === "ignored").map((f) => feedbackFindingId(f.id)));
+    // Feedback findings are rebuilt from their rows, so an answer given since the stage that raised them reaches the agent on any resume path.
+    // A row queued again by an answer is now in progress here, so the next poll cannot send it (and spend a second cycle) again.
+    const all = (latestFindings(ctx.job.id) as Finding[]).map((f) => {
+      const row = rows.find((x) => feedbackFindingId(x.id) === f.id);
+      if (!row || waiting.has(f.id)) return f;
+      if (row.status === "pending") setFeedbackStatus(d.db, [row.id], "applying");
+      return asFinding(row) as Finding;
+    });
+    const findings = all.filter((f) => !waiting.has(f.id));
+    if (findings.length === 0 && all.length > 0) return { kind: "needs_attention", reason: `No actionable request is left (no answer has been read yet): ${[...waiting].join(", ")} ${waiting.size === 1 ? "is" : "are"} waiting for an answer or was closed with a question. Reply on the question's thread and resume the job, or make a new /software-factory comment or job-page request that includes the answer.` };
     if (findings.length === 0) return { kind: "ok", output: { note: "no blocking findings to remediate" } };
     const early = await secretStop(p.cwd, p.info.base); // no agent run can fix a secret already in history
     if (early) return early;
@@ -456,9 +465,20 @@ export function createImplementationHandlers(d: ImplDeps) {
     if (unclear.length) {
       for (const u of unclear) record(ctx.job.id, "remediation.unclear", u.id, u.question);
       // The question stays with the request (status `asked`): it is not re-sent until a trusted reviewer answers on the thread.
-      for (const u of unclear) { const fid = feedbackIdOf(u.id); if (fid !== undefined) setFeedbackStatus(d.db, [fid], "asked", u.question); }
+      // Only an inline thread can carry an answer back to its request (`asked`). Anything else (a review summary, a command, the job page)
+      // is closed as not applied with the question recorded: the way forward is a new request that includes the answer.
+      const rowsNow = listFeedback(d.db, ctx.job.id);
+      const threadless: string[] = [];
+      for (const u of unclear) {
+        const fid = feedbackIdOf(u.id);
+        const row = fid === undefined ? undefined : rowsNow.find((x) => x.id === fid);
+        if (!row) continue;
+        if (row.source === "review" && isThreaded(row.externalId)) setFeedbackStatus(d.db, [row.id], "asked", u.question);
+        else { setFeedbackStatus(d.db, [row.id], "ignored", `Question: ${u.question} (repeat the request with the answer, as a /software-factory comment or on the job page)`); threadless.push(u.id); }
+      }
       await askOnThreads(ctx.job.id, project, unclear);
-      return { kind: "needs_attention", reason: `The implementer cannot act on ${unclear.map((u) => u.id).join(", ")} without an answer; nothing was pushed. The question${unclear.length === 1 ? " was" : "s were"} posted on the pull request.\n\n${unclear.map((u) => `- ${u.id}: ${u.question}`).join("\n")}\n\nA maintainer answers by replying on the thread; then resume the job and it picks the answer up.` };
+      const route = threadless.length ? `\n\n${threadless.join(", ")} ${threadless.length === 1 ? "has" : "have"} no thread to answer on: make a new /software-factory comment or job-page request that includes the answer.` : "";
+      return { kind: "needs_attention", reason: `The implementer cannot act on ${unclear.map((u) => u.id).join(", ")} without an answer; nothing was pushed. The question${unclear.length === 1 ? " was" : "s were"} posted on the pull request.\n\n${unclear.map((u) => `- ${u.id}: ${u.question}`).join("\n")}\n\nFor an inline review thread, a maintainer answers by replying on the thread; then resume the job and it picks the answer up.${route}` };
     }
     const after = await head(p.cwd);
     // Nothing changed and nothing was settled: another test-and-review cycle would see exactly the same thing. Retry this step,

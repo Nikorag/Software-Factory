@@ -5,7 +5,7 @@ import { decisions, jobs, prFeedback } from "../src/db/schema.js";
 import { FACTORY_MARK, GitHubError } from "../src/github/client.js";
 import { sandboxAvailable } from "../src/exec/sandbox.js";
 import { isTrusted, listFeedback, parseCommand, requestChanges } from "../src/core/feedback.js";
-import { JobError } from "../src/core/jobs.js";
+import { JobError, retryJob } from "../src/core/jobs.js";
 import { write } from "./helpers/impl-agent.js";
 import { sh } from "./helpers/git-fixture.js";
 import { decisionKinds, harness, impl, job, type H } from "./helpers/impl-harness.js";
@@ -265,6 +265,61 @@ describe.skipIf(!sandboxAvailable())("iterating on a raised pull request", () =>
       expect(fb(h).find((f) => f.externalId === "ic:900")).toMatchObject({ status: "ignored", note: "answer to request #1" });
       expect(job(h).remediationAttempts).toBe(cycles + 1);
       expect(decisionKinds(h)).toContain("feedback.answered");
+    }, 120_000);
+
+    it("an answer given on the thread reaches the agent when the held job is resumed the generic way (retry, no resume stage), and the fix spends one cycle", async () => {
+      const h = await harness({ timing: FAST });
+      await until(h, () => job(h).stage === "MERGING");
+      let asked = false, n = 0;
+      h.claude.b.remediate = (cwd) => write(cwd, "src/due.js", `${FIXED}// pass ${++n}\n`);
+      h.claude.b.remediation = () => asked
+        ? { accepted: ["feedback:1"], rejected: [], unclear: [], summary: "done" }
+        : (asked = true, { accepted: [], rejected: [], unclear: [{ id: "feedback:1", question: "UTC or local time?" }], summary: "needs an answer" });
+      h.github.inlineReview("make this work like the other one", { id: "rc:40" });
+      await until(h, () => job(h).stage === "NEEDS_ATTENTION");
+      h.github.humanComments("Use UTC", { id: "ic:901", parent: "rc:40", author: "sam", association: "COLLABORATOR" });
+      retryJob(h.ctx.handle.db, job(h).id, "dashboard"); // what the dashboard's Retry does: no resumeAt
+      expect(job(h).stage).toBe("CI_VALIDATION");
+      await until(h, () => fb(h)[0]?.status === "done" && job(h).stage === "MERGING", 300);
+      expect(fb(h)[0]!.status).toBe("done");
+      const prompts = impl(h).filter((r) => r.prompt.includes("feedback:1"));
+      expect(prompts).toHaveLength(2); // the question, then one fix: never a second pass for the same request
+      expect(prompts.at(-1)!.prompt).toContain("Answer from @sam: Use UTC");
+      expect(job(h).remediationAttempts).toBe(1);
+    }, 120_000);
+
+    it("a question on a review summary (no thread) cannot be answered there: it is closed with the question recorded and the user is told to repeat the request", async () => {
+      const h = await harness({ timing: FAST });
+      await until(h, () => job(h).stage === "MERGING");
+      let asked = false, n = 0;
+      h.claude.b.remediate = (cwd) => write(cwd, "src/due.js", `${FIXED}// pass ${++n}\n`);
+      h.claude.b.remediation = () => asked
+        ? { accepted: ["feedback:2"], rejected: [], unclear: [], summary: "done" }
+        : (asked = true, { accepted: [], rejected: [], unclear: [{ id: "feedback:1", question: "Which module do you mean?" }], summary: "needs an answer" });
+      h.github.reviewSummary("make it consistent", { id: "rv:80" });
+      await until(h, () => job(h).stage === "NEEDS_ATTENTION");
+      expect(fb(h)[0]!.status).toBe("ignored");
+      expect(fb(h)[0]!.note).toContain("Which module do you mean?");
+      expect(job(h).lastError).toContain("no thread to answer on");
+      expect(h.github.comments.some((c) => c.includes("Which module do you mean?") && c.includes("repeating the request"))).toBe(true);
+      requestChanges(h.ctx.handle.db, job(h).id, "Make it consistent with src/todos.js", "dashboard");
+      await until(h, () => fb(h)[1]?.status === "done" && job(h).stage === "MERGING", 300);
+      expect(fb(h)[1]!.status).toBe("done");
+      expect(impl(h).at(-1)!.prompt).not.toContain("feedback:1");
+    }, 120_000);
+
+    it("a review comment the implementer never handled is not reported as done: no 'Done' reply, and the row is closed as not applied", async () => {
+      const h = await harness({ timing: FAST });
+      await until(h, () => job(h).stage === "MERGING");
+      h.claude.b.remediate = (cwd) => write(cwd, "src/due.js", `${FIXED}// something else\n`);
+      h.claude.b.remediation = () => ({ accepted: [], rejected: [], unclear: [], summary: "changed something" });
+      h.github.inlineReview("rename isOverdue to isPastDue", { id: "rc:90" });
+      await until(h, () => fb(h)[0]?.status === "ignored" && job(h).stage === "MERGING", 300);
+      expect(fb(h)[0]!.note).toContain("No change recorded for this request");
+      expect(h.github.replies).toHaveLength(1);
+      expect(h.github.replies[0]!.body).toContain("No change recorded");
+      expect(h.github.replies[0]!.body).not.toContain("Done");
+      expect(h.github.comments.find((c) => c.includes("with the requested changes"))).not.toContain("✓ Done");
     }, 120_000);
 
     it("review-feedback fixes share the fix-cycle cap: the fix after the cap stops the job with the usual exhaustion message", async () => {

@@ -96,6 +96,7 @@ const FOOTER = (key: string, url: string) => `\n\n---\n**Raised by the Software 
  * opens the pull request, watches CI, reports readiness, and then waits for a human to merge. There is deliberately no
  * merge operation anywhere in this module or in `GitHubClient`.
  */
+const NO_CHANGE = "No change recorded for this request";
 export function createDeliveryHandlers(d: DeliveryDeps) {
   const git = d.git ?? realGit;
   const push = d.push ?? pushBranch;
@@ -258,13 +259,15 @@ export function createDeliveryHandlers(d: DeliveryDeps) {
   /** What became of each request in the fix passes since it was sent: done, declined (with the implementer's reason) or left for a human. */
   const feedbackOutcomes = (jobId: string, rows: FeedbackRow[]): { lines: string[]; note: (id: number) => string; summary: string } => {
     const runs = d.db.select().from(stageExecutions).where(and(eq(stageExecutions.jobId, jobId), eq(stageExecutions.stage, "REMEDIATION"), eq(stageExecutions.outcome, "succeeded"))).orderBy(desc(stageExecutions.id)).all()
-      .map((r) => (r.outputJson ? JSON.parse(r.outputJson) : {}) as { rejected?: { id: string; reason: string }[]; deferred?: { id: string; reason: string }[]; summary?: string });
+      .map((r) => (r.outputJson ? JSON.parse(r.outputJson) : {}) as { rejected?: { id: string; reason: string }[]; deferred?: { id: string; reason: string }[]; accepted?: string[]; summary?: string });
     const notes = new Map<number, string>();
     for (const f of rows) {
       const fid = feedbackFindingId(f.id);
       const rej = runs.map((r) => r.rejected?.find((x) => x.id === fid)).find(Boolean);
       const def = runs.map((r) => r.deferred?.find((x) => x.id === fid)).find(Boolean);
-      notes.set(f.id, rej ? `Not changed: ${rej.reason}` : def ? `Left for a human: ${def.reason}` : "Done");
+      // A reviewer's comment is only reported as done when the implementer said it fixed that finding; silence is not a fix.
+      const unhandled = f.source === "review" && !runs.some((r) => r.accepted?.includes(fid));
+      notes.set(f.id, rej ? `Not changed: ${rej.reason}` : def ? `Left for a human: ${def.reason}` : unhandled ? NO_CHANGE : "Done");
     }
     const lines = rows.map((f) => `${quote(f)}\n\n**${notes.get(f.id)!.startsWith("Done") ? "✓ " : ""}${notes.get(f.id)}**`);
     return { lines, note: (id) => notes.get(id) ?? "Done", summary: runs[0]?.summary ?? "" };
@@ -316,7 +319,10 @@ export function createDeliveryHandlers(d: DeliveryDeps) {
           const lines = o.lines.filter((_, i) => !threaded.includes(applied[i]!));
           const update = `**Updated by the Software Factory** with the requested changes (head ${headRef}). Checks passed and the reviews approved again.\n\n${lines.join("\n\n")}${threaded.length ? `${lines.length ? "\n\n" : ""}_Replied on ${threaded.length === 1 ? "the review thread" : `${threaded.length} review threads`}._` : ""}${o.summary ? `\n\n_What changed:_ ${o.summary}` : ""}`;
           try { await gh.commentOnPr(repo, pr.number, update); } catch (e) { if (applied.some((f) => f.source !== "review")) throw e; /* a failed courtesy comment never stops delivery of a review fix */ }
-          setFeedbackStatus(d.db, applied.map((f) => f.id), "done", o.note);
+          // Not "done" when nothing was recorded for it: it is closed as not applied, with that said, so it neither loops nor claims a fix.
+          const unrecorded = applied.filter((f) => o.note(f.id) === NO_CHANGE);
+          setFeedbackStatus(d.db, applied.filter((f) => !unrecorded.includes(f)).map((f) => f.id), "done", o.note);
+          setFeedbackStatus(d.db, unrecorded.map((f) => f.id), "ignored", `${NO_CHANGE}: repeat it with a /software-factory comment or on the job page`);
           for (const f of applied.filter((x) => x.source === "review")) {
             const note = o.note(f.id);
             await replyOnThread(gh, repo, pr.number, f, note.startsWith("Done") ? `Done in ${headRef}.${o.summary ? ` ${o.summary}` : ""}` : note);
