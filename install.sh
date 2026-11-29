@@ -28,12 +28,13 @@ main() {
   local APP="$HOME_DIR/app"
   local BIN="${FACTORY_BIN:-$HOME/.local/bin}"
   local DRY=0 CHECK_ONLY=0
-  for a in "$@"; do case "$a" in --dry-run) DRY=1 ;; --check) CHECK_ONLY=1 ;; esac; done
 
   say()  { printf '\033[1m==>\033[0m %s\n' "$*"; }
   warn() { printf '\033[33mwarning:\033[0m %s\n' "$*" >&2; }
   die()  { printf '\033[31merror:\033[0m %s\n' "$*" >&2; exit 1; }
   run()  { if [ "$DRY" = 1 ]; then printf '   [dry-run] %s\n' "$*"; else "$@"; fi; }
+
+  for a in "$@"; do case "$a" in --dry-run) DRY=1 ;; --check) CHECK_ONLY=1 ;; *) die "unknown option: $a (expected --check or --dry-run)" ;; esac; done
 
   if [ "$DRY" = 1 ]; then say "Software Factory installer (dry run: nothing will be changed)"; else say "Software Factory installer"; fi
 
