@@ -5,6 +5,10 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { FactoryConfig, ProjectOverrides, WorkflowsConfig } from "../src/config/schema.js";
 import { openDb, type DbHandle } from "../src/db/client.js";
+import { AgentRunner } from "../src/agents/runner.js";
+import { ModelRouter } from "../src/agents/router.js";
+import type { Agent, AgentResult } from "../src/agents/types.js";
+import { ModelsConfig } from "../src/config/schema.js";
 import { agentInvocations, decisions, jobs, projects, stageExecutions } from "../src/db/schema.js";
 import { Engine, type HandlerRegistry } from "../src/core/engine.js";
 import { continueJob, enqueue, getJob, JobError } from "../src/core/jobs.js";
@@ -137,6 +141,31 @@ describe("engine enforcement", () => {
   });
 });
 
+describe("enforcement inside a stage", () => {
+  it("a stage that makes two agent runs starts no second run once the first pushed usage over the limit, and the job is held for the budget", async () => {
+    const job = addJob();
+    const route = { provider: "anthropic" as const, model: "default" };
+    const started: string[] = [];
+    const agent: Agent = { provider: "anthropic", async run(): Promise<AgentResult> { started.push("run"); return { ok: true, text: "x", denials: [], exitCode: 0, durationMs: 1, usage: { input_tokens: 5000 } }; } };
+    const router = new ModelRouter(ModelsConfig.parse({ routes: { classification: route, specification: route, implementation: route, independent_review: route, final_review: route } }), { anthropic: agent, local: agent });
+    const ref: { e?: Engine } = {};
+    const runner = new AgentRunner({ db: h.db, router, logDir: tmp(), protectedPaths: [], budgetStop: (id) => ref.e?.budgetStop(id) ?? null });
+    const handlers: HandlerRegistry = { ...simulatedHandlers(), DISCOVERED: async (ctx) => {
+      const step = { jobId: ctx.job.id, executionId: ctx.executionId, task: "classification" as const, role: "classifier" as const, prompt: "p", cwd: tmp(), timeoutMs: 1000 };
+      await runner.run(step);
+      const second = await runner.run(step);
+      return second.ok ? { kind: "ok" } : { kind: "retry", reason: second.error ?? "failed" };
+    } };
+    ref.e = engine(handlers, cfg({ maxJobTokens: 3000 }));
+    await ref.e.tick();
+    expect(started).toHaveLength(1);
+    expect(getJob(h.db, job.id)).toMatchObject({ stage: "NEEDS_ATTENTION", heldFromStage: "DISCOVERED", stageAttempts: 0 });
+    expect(getJob(h.db, job.id)!.lastError).toContain("Job exceeded its token limit");
+    expect(decisionsOf(job.id).map((d) => d.kind)).toContain("budget.exceeded");
+    expect(h.db.select().from(agentInvocations).all()).toHaveLength(1);
+  });
+});
+
 describe("continue", () => {
   it("resumes at the held stage, records budget.continue, and counts only later usage so it does not re-trip at once", async () => {
     const job = addJob();
@@ -188,6 +217,20 @@ describe("rate-limit pause", () => {
     expect(j).toMatchObject({ status: "queued", stage: "DISCOVERED", stageAttempts: 1 }); // the ordinary retry path
     const p = decisionsOf(job.id).find((d) => d.kind === "rate_limit.pause")!;
     expect(JSON.parse(p.rationale!)).toMatchObject({ resetsAt: reset, window: "fiveHour" });
+  });
+
+  it("does not label a timeout, or a job that ends FAILED, as a plan-limit pause because of an earlier rate-limited run", async () => {
+    const job = addJob();
+    addRun(job.id, { raw: JSON.stringify({ failure: "rate_limited" }) }); // an old run of this job
+    const hang: HandlerRegistry = { ...simulatedHandlers(), DISCOVERED: () => new Promise(() => {}) };
+    await engine(hang, { ...cfg(), workflows: WorkflowsConfig.parse({ defaults: { timeoutSeconds: 1, maxRetries: 0 } }) }).tick();
+    expect(getJob(h.db, job.id)!.stage).toBe("FAILED");
+    expect(decisionsOf(job.id).map((d) => d.kind)).not.toContain("rate_limit.pause");
+    const other = addJob("b");
+    const failing: HandlerRegistry = { ...simulatedHandlers(), DISCOVERED: async (ctx) => { addRun(ctx.job.id, { raw: JSON.stringify({ failure: "rate_limited" }), execId: ctx.executionId }); return { kind: "retry", reason: "rl" }; } };
+    await engine(failing, { ...cfg(), workflows: WorkflowsConfig.parse({ defaults: { timeoutSeconds: 5, maxRetries: 0 } }) }).tick();
+    expect(getJob(h.db, other.id)!.stage).toBe("FAILED");
+    expect(decisionsOf(other.id).map((d) => d.kind)).not.toContain("rate_limit.pause"); // failed, not paused
   });
 
   it("while the plan gate is closed nothing starts and nothing is written: the job API reports the pause", () => {

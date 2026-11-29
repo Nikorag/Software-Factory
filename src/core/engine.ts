@@ -291,7 +291,25 @@ export class Engine {
       finish("timed_out", { error: `exceeded ${policy.timeoutSeconds}s` });
       return this.afterFailure(job, stage, `timed out after ${policy.timeoutSeconds}s`, policy.maxRetries);
     }
-    return this.apply(job, stage, result, finish, undefined, policy.maxRetries);
+    // A stage that stopped without succeeding while over its limit is held for the budget, not retried or failed: the runs it was
+    // refused (see budgetStop) are not the job's fault. A stage that succeeded or asked for remediation advances, and the next check holds it.
+    if ((result.kind === "retry" || result.kind === "fail" || result.kind === "blocked" || result.kind === "needs_attention") && this.overBudget(job)) {
+      finish("failed", { error: result.reason });
+      return false;
+    }
+    // Only the run that just failed counts as a plan-limit refusal (not an earlier run of the job).
+    const lastRun = result.kind === "retry" ? db.select({ u: agentInvocations.usageJson }).from(agentInvocations).where(eq(agentInvocations.stageExecutionId, execId)).orderBy(desc(agentInvocations.id)).get() : undefined;
+    const rateLimited = Boolean(lastRun?.u && /"failure":"rate_limited"/.test(lastRun.u));
+    return this.apply(job, stage, result, finish, undefined, policy.maxRetries, rateLimited);
+  }
+
+  /** The reason a new agent run must not start for this job (it is over its limit), or null. Read-only: the engine holds the job afterwards. */
+  budgetStop(jobId: string): string | null {
+    const job = getJob(this.o.db, jobId);
+    if (!job) return null;
+    const limits = this.jobLimits(job);
+    if (limits.maxJobSeconds === undefined && limits.maxJobTokens === undefined) return null;
+    return budgetBreach(limits, usageSince(this.o.db, jobId, budgetBaseline(this.o.db, job), this.o.now()))?.message ?? null;
   }
 
   /** Waits (bounded) for an aborted handler to stop. If it has not, its job is kept from being claimed again until it has. */
@@ -320,7 +338,7 @@ export class Engine {
   private apply(
     job: JobRow, stage: StageName, result: StageResult,
     finish: (o: "succeeded" | "failed" | "timed_out" | "cancelled" | "waiting", e?: { output?: unknown; error?: string }) => unknown,
-    note?: string, maxRetries = 0,
+    note?: string, maxRetries = 0, rateLimited = false,
   ): boolean {
     const { db } = this.o;
     switch (result.kind) {
@@ -385,7 +403,7 @@ export class Engine {
       }
       case "retry":
         finish("failed", { error: result.reason });
-        return this.afterFailure(job, stage, result.reason, maxRetries);
+        return this.afterFailure(job, stage, result.reason, maxRetries, rateLimited);
       case "blocked":
         finish("failed", { error: result.reason });
         this.hold(job, "BLOCKED", result.reason);
@@ -402,16 +420,15 @@ export class Engine {
   }
 
   /** Retry with exponential backoff, or fail once retries are exhausted. Never loops forever. */
-  private afterFailure(job: JobRow, stage: StageName, reason: string, maxRetries: number): boolean {
+  private afterFailure(job: JobRow, stage: StageName, reason: string, maxRetries: number, rateLimited = false): boolean {
     const { db } = this.o;
     const failures = job.stageAttempts + 1;
-    // A run the subscription refused is labelled as a plan-limit pause. Retry accounting is unchanged: it still goes through the same backoff.
-    const lastRun = db.select({ u: agentInvocations.usageJson }).from(agentInvocations).where(eq(agentInvocations.jobId, job.id)).orderBy(desc(agentInvocations.id)).get();
-    if (lastRun?.u && /"failure":"rate_limited"/.test(lastRun.u)) {
+    if (failures > maxRetries) { this.hold(job, "FAILED", `${stage} failed after ${failures} attempt(s): ${reason}`); return false; }
+    // A retry caused by a run the subscription refused is labelled as a plan-limit pause. Retry accounting is unchanged: same backoff.
+    if (rateLimited) {
       const ex = exhaustedLimit(this.o.claudeLimits(), this.o.now().getTime());
       this.recordRatePause(job.id, `${stage} hit the plan limit`, ex?.resetsAt ?? null, ex?.window);
     }
-    if (failures > maxRetries) { this.hold(job, "FAILED", `${stage} failed after ${failures} attempt(s): ${reason}`); return false; }
     const notBefore = new Date(this.o.now().getTime() + this.o.backoffBaseMs * 2 ** (failures - 1));
     db.update(jobs).set({ status: "queued", leaseOwner: null, leaseExpiresAt: null, stageAttempts: failures, notBefore, lastError: reason, updatedAt: this.o.now() }).where(eq(jobs.id, job.id)).run();
     return false; // rescheduled; scheduler will reclaim after backoff
