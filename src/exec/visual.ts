@@ -133,6 +133,8 @@ async function runSide(side: VisualSide, worktree: string, o: CaptureOptions, d:
     ...(useSandbox ? { TURBO_CACHE_DIR: join(cacheDir, "turbo"), NX_CACHE_DIRECTORY: join(cacheDir, "nx") } : {}),
     SF_VISUAL_URL: o.config.url.replace(/\/$/, ""), SF_VISUAL_ROUTES: JSON.stringify(o.config.routes), SF_VISUAL_FILES: JSON.stringify(files), SF_VISUAL_OUT: out, SF_VISUAL_LABEL: side,
   });
+  // Something already answering means the readiness check below could not tell our app from a foreign one: never capture that.
+  if (await probe(o.config.url)) return fail("start", `${o.config.url} already answers before the start command ran (port already in use), so the screenshots could not be proven to come from this project's app`);
   const server = spawnIt({ cmd: (prefix[0] ?? "/bin/sh"), args: [...prefix.slice(1), ...(prefix.length ? ["/bin/sh"] : []), "-c", o.config.start], cwd: worktree, env });
   let exited = false;
   void server.exited.then(() => { exited = true; });
@@ -141,7 +143,11 @@ async function runSide(side: VisualSide, worktree: string, o: CaptureOptions, d:
     for (;;) {
       if (o.signal?.aborted) return fail("ready", "cancelled while waiting for the app", server.output());
       if (exited) return fail("start", "the start command exited before the app answered", server.output());
-      if (await probe(o.config.url)) break;
+      if (await probe(o.config.url)) {
+        await Promise.race([server.exited, Promise.resolve()]); // let an exit that raced the answer register
+        if (exited) return fail("start", "the start command exited, so the answer at the URL is not from the app it started", server.output());
+        break;
+      }
       if (now() >= readyBy) return fail("ready", `${o.config.url} did not answer within ${Math.round((o.readyTimeoutMs ?? 60_000) / 1000)}s`, server.output());
       await sleep(500);
     }

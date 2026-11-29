@@ -1,8 +1,8 @@
-import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
-import { jobs, linearOutbox, stageExecutions, worktrees } from "../src/db/schema.js";
+import { artifacts, jobs, linearOutbox, stageExecutions, worktrees } from "../src/db/schema.js";
 import { sandboxAvailable } from "../src/exec/sandbox.js";
 import { flushOutbox } from "../src/linear/outbox.js";
 import { GitHubError } from "../src/github/client.js";
@@ -406,6 +406,22 @@ describe.skipIf(!sandboxAvailable())("visual evidence in the PR (injected captur
     const h = await harness({ timing: FAST, project: { visualCapture, allowLoopback: true }, captureVisual: async () => okEvidence, pushEvidence: async () => { throw new Error("remote hung up"); } });
     await until(h, () => stageOf(h) === "MERGING");
     expect(h.github.created[0]!.body).toMatch(/FAILED to attach[\s\S]*remote hung up/);
+  });
+
+  it("the FAILED-to-attach notice survives a completion report larger than the body cap", async () => {
+    const hh: { h?: H } = {};
+    // The push double inflates the stored completion report (delivery reads it right after the push attempt), then fails.
+    const h = await harness({ timing: FAST, project: { visualCapture, allowLoopback: true }, captureVisual: async () => okEvidence, pushEvidence: async () => {
+      const r = hh.h!.ctx.handle.db.select().from(artifacts).where(eq(artifacts.kind, "completion-report")).all().at(-1)!;
+      writeFileSync(r.path, `${readFileSync(r.path, "utf8")}\n${"x\n".repeat(80_000)}`);
+      throw new Error("remote hung up");
+    } });
+    hh.h = h;
+    await until(h, () => stageOf(h) === "MERGING");
+    const body = h.github.created[0]!.body;
+    expect(body.length).toBeLessThanOrEqual(60_000);
+    expect(body).toMatch(/Report truncated/);
+    expect(body).toMatch(/FAILED to attach[\s\S]*remote hung up/);
   });
 
   it("without allowLoopback the real capture does not run and the evidence says why", async () => {

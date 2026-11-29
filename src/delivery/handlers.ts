@@ -85,12 +85,13 @@ export function prSummary(o: { summary?: string | null; title: string; commits?:
  * summary always survive; the human-verification list is capped next, and the completion report, the bulk of any body, takes
  * the cut. The full report stays on the job page.
  */
-export function fitPrBody(o: { summary: string; report: string; human: string; footer: string }, max = GITHUB_BODY_MAX): string {
+export function fitPrBody(o: { summary: string; report: string; human: string; footer: string; /** A warning that must never be cut (reserved before the report is clipped), shown right after the summary. */ notice?: string }, max = GITHUB_BODY_MAX): string {
   const summary = clipText(o.summary, 4_000, (n) => `\n_…[${n} more characters omitted]_`);
   const human = clipText(o.human, 12_000, (n) => `\n- _…[${n} more characters of items omitted: see the job page]_`);
-  const room = max - summary.length - human.length - o.footer.length;
+  const notice = clipText(o.notice ?? "", 2_000, (n) => `\n_…[${n} more characters omitted]_`);
+  const room = max - summary.length - notice.length - human.length - o.footer.length;
   const report = clipText(o.report, Math.max(2_000, room), (n) => `\n\n_…[Report truncated: ${n} more characters. The full completion report is on the job page in the factory dashboard.]_`);
-  return `${summary}${report}${human}${o.footer}`;
+  return `${summary}${notice}${report}${human}${o.footer}`;
 }
 
 const FOOTER = (key: string, url: string) => `\n\n---\n**Raised by the Software Factory** for [${key}](${url}). It is **not** merged automatically: a human reviews and merges this PR.`;
@@ -234,7 +235,7 @@ export function createDeliveryHandlers(d: DeliveryDeps) {
     } catch (e) {
       const why = (e instanceof GitError || e instanceof PushRejected ? e.message : (e as Error).message).replace(/AUTHORIZATION: basic \S+/gi, "AUTHORIZATION: [REDACTED]").slice(0, 400);
       record(jobId, "visual.push-failed", `screenshots were not pushed to ${m.branch}`, why);
-      return `\n\n> **Visual evidence: FAILED to attach.** The screenshots could not be pushed to \`${m.branch}\`, so the links above do not work: ${why}\n`;
+      return `\n\n> **Visual evidence: FAILED to attach.** The screenshots could not be pushed to \`${m.branch}\`, so the links in the Visual evidence section do not work:${why}\n`;
     }
   };
 
@@ -247,10 +248,10 @@ export function createDeliveryHandlers(d: DeliveryDeps) {
       const gh = d.github(project);
       if ((await git(p.cwd, ["status", "--porcelain"])).length) return { kind: "needs_attention", reason: "refusing to push: the worktree has uncommitted changes" };
       await push(p.cwd, p.info.branch, { defaultBranch: project.defaultBranch, account: project.github.account, env: d.hosts && project.host === "bitbucket" ? await d.hosts.gitAuth(project) : undefined, git });
+      const attachNotice = await pushVisualEvidence(ctx.job.id, project);
       const reportRow = d.db.select().from(artifacts).where(and(eq(artifacts.jobId, ctx.job.id), eq(artifacts.kind, "completion-report"))).orderBy(asc(artifacts.id)).all().at(-1);
       let report = "";
       try { report = reportRow ? readFileSync(reportRow.path, "utf8") : ""; } catch { /* the PR is still worth raising */ }
-      report += await pushVisualEvidence(ctx.job.id, project);
       const existing = await gh.findPr(repo, p.info.branch);
       if (existing && existing.state !== "OPEN") {
         return { kind: "needs_attention", reason: `A pull request for ${p.info.branch} already exists and is ${existing.state} (${existing.url}). The factory will not reopen or replace it.` };
@@ -276,7 +277,7 @@ export function createDeliveryHandlers(d: DeliveryDeps) {
         try { commits = (await git(p.cwd, ["log", "--format=%s", `${p.info.base}..HEAD`])).split("\n"); } catch { /* the title alone will do */ }
         const summary = prSummary({ summary: implSummary, title: p.issue.title, commits });
         const humanSection = human.length ? `\n\n${HUMAN_HEADING}\n${human.join("\n")}` : "";
-        pr = await gh.createPr(repo, { head: p.info.branch, base: project.defaultBranch, title: `${p.issue.identifier}: ${p.issue.title}`, body: fitPrBody({ summary: summary ? `${summary}\n\n` : "", report: report || `Implements ${p.issue.identifier}.`, human: humanSection, footer: FOOTER(p.issue.identifier, p.issue.url) }) });
+        pr = await gh.createPr(repo, { head: p.info.branch, base: project.defaultBranch, title: `${p.issue.identifier}: ${p.issue.title}`, body: fitPrBody({ summary: summary ? `${summary}\n\n` : "", report: report || `Implements ${p.issue.identifier}.`, human: humanSection, notice: attachNotice ? `${attachNotice.trim()}\n\n` : "", footer: FOOTER(p.issue.identifier, p.issue.url) }) });
         markPosted(ctx.job.id, human);
       }
       d.db.update(jobs).set({ prUrl: pr.url }).where(eq(jobs.id, ctx.job.id)).run();

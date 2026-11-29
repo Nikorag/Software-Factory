@@ -67,7 +67,7 @@ describe("visualCapture config", () => {
 // ---- the capture orchestration, with a spawn double and a git double: nothing real starts ----
 
 interface Sig { cwd: string; args: string[]; env: NodeJS.ProcessEnv; signals: string[]; handle: ServerHandle }
-function rig(o: { allowLoopback?: boolean; startExits?: boolean; ready?: (cwd: string) => boolean; captureExit?: (side: string) => number; skipFiles?: boolean; installOk?: boolean; sandbox?: boolean } = {}) {
+function rig(o: { allowLoopback?: boolean; startExits?: boolean; ready?: (cwd: string) => boolean; captureExit?: (side: string) => number; skipFiles?: boolean; foreign?: boolean; installOk?: boolean; sandbox?: boolean } = {}) {
   const dir = tmp();
   const jobWorktree = join(dir, "job-wt");
   mkdirSync(jobWorktree);
@@ -75,7 +75,7 @@ function rig(o: { allowLoopback?: boolean; startExits?: boolean; ready?: (cwd: s
   const servers: Sig[] = [];
   const runs: { cwd: string; env: NodeJS.ProcessEnv; args: string[] }[] = [];
   const installs: string[] = [];
-  let t = 0;
+  let t = 0, live = false;
   const git: CaptureDeps["git"] = async (cwd, args) => {
     gitCalls.push({ cwd, args });
     if (args[0] === "worktree" && args[1] === "add") mkdirSync(args[3]!, { recursive: true });
@@ -87,11 +87,13 @@ function rig(o: { allowLoopback?: boolean; startExits?: boolean; ready?: (cwd: s
     git, available: () => o.sandbox ?? false, now: () => t, sleep: async (ms) => { t += ms; },
     spawn: ({ args, cwd, env }) => {
       const signals: string[] = [];
-      const handle: ServerHandle = { exited: o.startExits ? Promise.resolve(1) : new Promise(() => {}), output: () => "boom: EADDRINUSE", killGroup: (s) => { signals.push(s); } };
+      live = true;
+      const handle: ServerHandle = { exited: o.startExits ? Promise.resolve(1) : new Promise(() => {}), output: () => "boom: EADDRINUSE", killGroup: (s) => { signals.push(s); if (s === "SIGKILL") live = false; } };
       servers.push({ cwd, args, env, signals, handle });
       return handle;
     },
-    probe: async () => (o.ready ? o.ready(servers.at(-1)!.cwd) : true),
+    // Nothing answers before our server is spawned (unless `foreign`), and not after its group was killed.
+    probe: async () => (live ? (o.ready ? o.ready(servers.at(-1)!.cwd) : true) : (o.foreign ?? false)),
     run: async ({ cwd, env, args }) => {
       runs.push({ cwd, env, args });
       const side = env.SF_VISUAL_LABEL!;
@@ -173,6 +175,25 @@ describe("captureVisual", () => {
     expect(r.runs).toHaveLength(0);
     const section = visualSection(v).join("\n");
     expect(section).toContain("**FAILED**"); expect(section).toContain("EADDRINUSE"); expect(section).not.toContain("PASS");
+  });
+
+  it("fails when something already answers at the URL before the start command runs, and captures nothing", async () => {
+    const r = rig({ foreign: true });
+    const v = await captureVisual(r.opts, r.deps);
+    expect(v.status).toBe("failed");
+    expect(v.failures.map((f) => f.phase)).toEqual(["start", "start"]);
+    expect(v.failures[0]!.message).toMatch(/already answers.*port already in use/);
+    expect(r.servers).toHaveLength(0); expect(r.runs).toHaveLength(0);
+  });
+
+  it("fails when the URL answers but the start process has exited (a foreign app answered), and captures nothing", async () => {
+    const r = rig({ startExits: true, ready: () => true });
+    const v = await captureVisual(r.opts, r.deps);
+    expect(v.status).toBe("failed");
+    expect(v.failures.map((f) => [f.side, f.phase])).toEqual([["before", "start"], ["after", "start"]]);
+    expect(v.failures[0]!.message).toMatch(/exited, so the answer/);
+    expect(r.runs).toHaveLength(0);
+    expect(r.servers.every((s) => s.signals.includes("SIGKILL"))).toBe(true);
   });
 
   it("a URL that never answers times out as FAILED and the group is killed", async () => {
