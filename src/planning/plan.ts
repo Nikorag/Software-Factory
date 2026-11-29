@@ -9,6 +9,10 @@ export const ImplementationPlan = z.object({
   questions: z.array(z.string()).default([]).describe("exact questions a human must answer; empty if ready"),
   prompt: z.string().describe("the complete, concise prompt for the implementing agent: objective, requirements, repository context, conventions, constraints, testing expectations"),
   acceptanceCriteria: z.array(z.string()).describe("short, testable statements of what done means"),
+  // "unknown" is never asked for: it is what a missing or unrecognised size becomes, so sizing can never fail the stage.
+  size: z.enum(["small", "medium", "too_large", "unknown"]).catch("unknown").default("unknown").describe("small = one focused change; medium = several related changes that fit one reviewable PR; too_large = several independent deliverables or many unrelated areas, not reasonably one PR"),
+  sizeReasoning: z.string().default("").describe("why the ticket has that size"),
+  suggestedSplit: z.array(z.string()).default([]).describe("for too_large: 2-5 independently shippable sub-tickets, each a short title and a one-line scope"),
 });
 export type ImplementationPlan = z.infer<typeof ImplementationPlan>;
 
