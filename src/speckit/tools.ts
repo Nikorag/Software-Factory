@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { FACTORY_AUTHOR } from "../core/identity.js";
 import { git as realGit, type GitFn } from "../repo/git.js";
 import { runProcess, type RunOptions, type RunResult } from "../agents/process.js";
 
@@ -28,7 +29,7 @@ export async function initSpecKit(cwd: string, d: InitDeps = {}): Promise<void> 
 }
 
 // Identity via environment, which git honours over `-c`/config, so a user's own GIT_AUTHOR_* cannot override it.
-const IDENT_ENV = { GIT_AUTHOR_NAME: "Software Factory", GIT_AUTHOR_EMAIL: "factory@localhost", GIT_COMMITTER_NAME: "Software Factory", GIT_COMMITTER_EMAIL: "factory@localhost" };
+const IDENT_ENV = { GIT_AUTHOR_NAME: FACTORY_AUTHOR.name, GIT_AUTHOR_EMAIL: FACTORY_AUTHOR.email, GIT_COMMITTER_NAME: FACTORY_AUTHOR.name, GIT_COMMITTER_EMAIL: FACTORY_AUTHOR.email };
 
 /** Commits only the given paths, if they changed. The factory commits spec artefacts itself; spec agents cannot commit. */
 export async function commitPaths(cwd: string, paths: string[], message: string, git: GitFn = realGit): Promise<boolean> {

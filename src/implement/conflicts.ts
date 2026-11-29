@@ -9,6 +9,7 @@ import type { ProjectConfig } from "../config/schema.js";
 import { GitHubError, type GitHubClient } from "../github/client.js";
 import { git as realGit, GitError, type GitFn } from "../repo/git.js";
 import { repoSlug } from "../delivery/handlers.js";
+import { recordPrOutcome } from "../service/outcomes.js";
 import { latestPlan } from "../planning/plan.js";
 import { conflictPrompt } from "./prompts.js";
 import { ConflictResolution } from "./schemas.js";
@@ -63,7 +64,9 @@ export function createConflictHandler(d: ConflictDeps, kit: ReturnType<typeof cr
 
     try {
       const repo = await repoSlug(project, git);
-      const pr = await d.github(project).getPr(repo, number);
+      const gh = d.github(project);
+      const pr = await gh.getPr(repo, number);
+      if (pr.state === "CLOSED") await recordPrOutcome(d.db, gh, repo, ctx.job.id, pr); // keeps the merge-rate denominator complete
       if (pr.state === "CLOSED") return { kind: "fail", reason: `The pull request was closed without merging (${pr.url}).` };
       const base = pr.baseRefName || project.defaultBranch;
       const midMerge = await ok(p.cwd, ["rev-parse", "-q", "--verify", "MERGE_HEAD"]); // a crash or timeout left a merge half-resolved: continue it

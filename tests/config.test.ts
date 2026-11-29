@@ -60,7 +60,7 @@ describe("loadConfig", () => {
 describe("workflow.planning_mode (per profile)", () => {
   it("defaults to the lightweight haiku_prompt workflow, with Haiku writing the prompt", () => {
     const c = loadConfig(dir({ "models.yaml": MODELS }));
-    expect(c.factory.workflow).toEqual({ planning_mode: "haiku_prompt", max_conflict_resolutions: 3 });
+    expect(c.factory.workflow).toEqual({ planning_mode: "haiku_prompt", max_conflict_resolutions: 3, size_check: "too_large" });
     expect(c.models.routes.prompt_generation).toEqual({ provider: "anthropic", model: "haiku" });
     expect(loadConfig("config").factory.workflow.planning_mode).toBe("haiku_prompt");
   });

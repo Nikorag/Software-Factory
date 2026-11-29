@@ -24,7 +24,7 @@ import { makeRepo, sh, tmp } from "./helpers/git-fixture.js";
 let bb: FakeBitbucket;
 beforeAll(async () => { bb = await new FakeBitbucket().start(); });
 afterAll(() => bb.stop());
-beforeEach(() => { bb.commentList = []; bb.permissions.clear(); bb.permissionStatus = 200; bb.permissionCalls = []; bb.commentPageSize = 100; bb.prs = []; bb.statuses.clear(); bb.comments = []; bb.restrictions = []; bb.pipelines = []; bb.calls = []; bb.restrictionStatus = 200; bb.expect = "Bearer good-token"; });
+beforeEach(() => { bb.commentList = []; bb.permissions.clear(); bb.permissionStatus = 200; bb.permissionCalls = []; bb.commentPageSize = 100; bb.prs = []; bb.statuses.clear(); bb.commits.clear(); bb.comments = []; bb.restrictions = []; bb.pipelines = []; bb.calls = []; bb.restrictionStatus = 200; bb.expect = "Bearer good-token"; });
 
 const ACCESS = { kind: "access-token" as const, token: "good-token" };
 const client = (c = ACCESS) => createBitbucketClient({ credential: c, apiBase: bb.url, sleep: async () => {} });
@@ -86,6 +86,12 @@ describe("Bitbucket pull requests (behind the factory's PR interface)", () => {
     expect(await client().checks("acme/widgets", 2)).toEqual([]);                              // a repo with no CI is not an error
     await client().commentOnPr("acme/widgets", 1, "Ready for review");
     expect(bb.comments).toEqual([{ pr: 1, raw: "Ready for review" }]);
+  });
+  it("lists a PR's commits across pages, oldest first, splitting 'Name <email>' authors", async () => {
+    bb.addPr({ branch: "x" });
+    bb.commits.set(1, [{ hash: "c3", author: { raw: "Jamie B <jamie@example.com>" } }, { hash: "c2", author: { raw: "Software Factory <factory@localhost>" } }, { hash: "c1", author: { raw: "no-email-author" } }]);
+    expect(await client().listPrCommits("acme/widgets", 1)).toEqual([{ sha: "c1", name: "no-email-author", email: "" }, { sha: "c2", name: "Software Factory", email: "factory@localhost" }, { sha: "c3", name: "Jamie B", email: "jamie@example.com" }]);
+    expect(await client().listPrCommits("acme/widgets", 2)).toEqual([]);
   });
   it("fetches the log of a failed pipeline step for remediation, best effort", async () => {
     bb.pipelines = [{ uuid: "{p-1}", build_number: 12 }];

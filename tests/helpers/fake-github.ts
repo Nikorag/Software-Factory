@@ -1,4 +1,4 @@
-import { GitHubError, type CheckInfo, type GitHubClient, type PrComment, type PrInfo } from "../../src/github/client.js";
+import { GitHubError, type CheckInfo, type GitHubClient, type PrComment, type PrCommit, type PrInfo } from "../../src/github/client.js";
 
 /**
  * In-memory GitHub. NOTE what it cannot do: there is no merge method, mirroring the real `GitHubClient`. A "human merge"
@@ -37,6 +37,11 @@ export class FakeGitHub implements GitHubClient {
   /** Comments people have written on the PR (the factory's own are in `comments`). */
   prCommentList: PrComment[] = [];
   async prComments() { this.calls.push("prComments"); this.maybeFail("prComments"); return this.prCommentList; }
+  /** Commits on the PR branch, by PR number. */
+  commitsByPr: Record<number, PrCommit[]> = {};
+  async listPrCommits(_repo: string, number: number) { this.calls.push("listPrCommits"); this.maybeFail("listPrCommits"); return this.commitsByPr[number] ?? []; }
+  /** Test-only: a commit lands on the PR branch (default author: the factory). */
+  addCommit(number: number, o: Partial<PrCommit> = {}) { const l = (this.commitsByPr[number] ??= []); l.push({ sha: `sha${l.length + 1}`, email: "factory@localhost", name: "Software Factory", ...o }); }
   /** Test-only: someone comments on the PR in GitHub. */
   humanComments(body: string, o: Partial<PrComment> = {}) { const n = this.prCommentList.length + 1; this.prCommentList.push({ id: `ic:${n}`, author: "jamie", association: "OWNER", body, url: `https://github.com/o/r/pull/1#issuecomment-${n}`, path: null, line: null, createdAt: new Date(Date.now() + n).toISOString(), ...o }); }
 

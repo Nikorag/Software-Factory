@@ -31,6 +31,16 @@ describe("createGhClient (argument building and parsing; verified field names fr
     for (const c of calls) expect(c.slice(0, 2)).toEqual(["api", "--paginate"]);
     expect(calls.map((c) => c[2])).toEqual(["repos/o/r/issues/5/comments", "repos/o/r/pulls/5/comments", "repos/o/r/pulls/5/reviews"]);
   });
+  it("listPrCommits reads every page of the PR's commits with the commit author's email and name", async () => {
+    const { run, calls } = fake({ "pulls/5/commits": `{"sha":"a1","email":"factory@localhost","name":"Software Factory"}\n{"sha":"b2","email":"jamie@example.com","name":"Jamie"}\n\n{"sha":"c3","email":"","name":""}\n` });
+    const list = await createGhClient({ run }).listPrCommits("o/r", 5);
+    expect(list).toEqual([{ sha: "a1", email: "factory@localhost", name: "Software Factory" }, { sha: "b2", email: "jamie@example.com", name: "Jamie" }, { sha: "c3", email: "", name: "" }]);
+    expect(calls[0]!.slice(0, 3)).toEqual(["api", "--paginate", "repos/o/r/pulls/5/commits"]);
+  });
+  it("listPrCommits returns [] for no commits and raises a classified error when gh fails", async () => {
+    expect(await createGhClient({ run: fake({}).run }).listPrCommits("o/r", 5)).toEqual([]);
+    await expect(createGhClient({ run: fake({ "pulls/5/commits": new Error("HTTP 404") }).run }).listPrCommits("o/r", 5)).rejects.toBeInstanceOf(GitHubError);
+  });
   it("prComments carries a thread reply's parent and a review summary's state; the jq asks GitHub for them", async () => {
     const { run, calls } = fake({
       "pulls/5/comments": `{"id":23,"author":"sam","association":"MEMBER","body":"and here too","url":"u","createdAt":"2026-11-27T10:00:01Z","path":"src/a.ts","line":9,"parent":22}\n`,

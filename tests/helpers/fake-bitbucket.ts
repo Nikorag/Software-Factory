@@ -10,6 +10,8 @@ export class FakeBitbucket {
   repos = new Map<string, Json>([["acme/widgets", { full_name: "acme/widgets", is_private: true, mainbranch: { name: "main" } }]]);
   prs: Json[] = [];
   statuses = new Map<number, Json[]>();
+  /** commits per PR number, newest first, in Bitbucket's shape: { hash, author: { raw: "Name <email>" } } */
+  commits = new Map<number, Json[]>();
   comments: { pr: number; raw: string; parent?: number }[] = [];
   /** Comments people have written (GET), as Bitbucket's JSON. */
   commentList: { pr: number; json: Json }[] = [];
@@ -71,6 +73,12 @@ export class FakeBitbucket {
     let r: RegExpExecArray | null;
     if ((r = /^\/pullrequests\/(\d+)$/.exec(rest))) { const pr = this.prs.find((p) => p.id === Number(r![1])); return pr ? send(200, pr) : send(404, { error: { message: "no pr" } }); }
     if ((r = /^\/pullrequests\/(\d+)\/statuses$/.exec(rest))) return send(200, { values: this.statuses.get(Number(r[1])) ?? [] });
+    if ((r = /^\/pullrequests\/(\d+)\/commits$/.exec(rest))) {
+      // Newest first, two per page, with an absolute `next` link like the real API.
+      const all = this.commits.get(Number(r[1])) ?? [], page = Number(u.searchParams.get("page") ?? 1);
+      const next = page * 2 < all.length ? `${this.url}${u.pathname.replace(/^\/2\.0/, "")}?pagelen=100&page=${page + 1}` : undefined;
+      return send(200, { values: all.slice((page - 1) * 2, page * 2), ...(next ? { next } : {}) });
+    }
     if ((r = /^\/pullrequests\/(\d+)\/comments$/.exec(rest)) && req.method === "GET") {
       const all = this.commentList.filter((c) => c.pr === Number(r![1])).map((c) => c.json);
       const page = Number(u.searchParams.get("page") ?? 1), size = this.commentPageSize;
