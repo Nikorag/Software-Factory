@@ -6,7 +6,7 @@ import { artifacts, decisions, jobs, stageExecutions } from "../db/schema.js";
 import { createStageKit, type StageKitDeps } from "../app/stage-kit.js";
 import type { ProjectConfig } from "../config/schema.js";
 import type { Hosts } from "../host/index.js";
-import { clipText, GITHUB_BODY_MAX, GitHubError, type CheckInfo, type GitHubClient, type PrInfo } from "../github/client.js";
+import { clipText, FACTORY_MARK, GITHUB_BODY_MAX, GitHubError, type CheckInfo, type GitHubClient, type PrComment, type PrInfo } from "../github/client.js";
 import { enqueueOutbox } from "../linear/outbox.js";
 import { checkBranchProtection, createGhApi, parseRemote } from "../repo/inspect.js";
 import { git as realGit, GitError, type GitFn } from "../repo/git.js";
@@ -15,7 +15,7 @@ import { WorktreeError } from "../repo/worktrees.js";
 import { conflictAttempts, DEFAULT_MAX_CONFLICT_RESOLUTIONS } from "../implement/conflicts.js";
 import { deferrals, openTasks, triage } from "../implement/history.js";
 import { readSpecBundle } from "../speckit/artifacts.js";
-import { addFeedback, applyingFeedback, asFinding, COMMANDS, dropOpenFeedback, feedbackFindingId, isTrusted, parseCommand, pendingFeedback, quote, setFeedbackStatus, type FeedbackRow } from "../core/feedback.js";
+import { addFeedback, applyingFeedback, answerFeedback, askedFeedback, asFinding, COMMANDS, dropOpenFeedback, feedbackFindingId, isThreaded, isTrusted, parseCommand, pendingFeedback, quote, replyOnThread, setFeedbackStatus, UNDETERMINED, type FeedbackRow } from "../core/feedback.js";
 
 export interface DeliveryTiming { ciPollMs: number; ciMaxMs: number; noCiGraceMs: number; mergePollMs: number; mergeMaxMs: number }
 // mergePollMs is also how quickly a `/software-factory` PR comment is noticed while the PR waits for a human (a request from the job page wakes the job at once).
@@ -98,6 +98,7 @@ const FOOTER = (key: string, url: string) => `\n\n---\n**Raised by the Software 
  * opens the pull request, watches CI, reports readiness, and then waits for a human to merge. There is deliberately no
  * merge operation anywhere in this module or in `GitHubClient`.
  */
+const NO_CHANGE = "No change recorded for this request";
 export function createDeliveryHandlers(d: DeliveryDeps) {
   const git = d.git ?? realGit;
   const push = d.push ?? pushBranch;
@@ -148,21 +149,64 @@ export function createDeliveryHandlers(d: DeliveryDeps) {
     return { kind: "remediate", to: "CONFLICT_RESOLUTION", reason: `merge conflicts with ${pr.baseRefName} (${pr.url})`, output: { pr: pr.url, base: pr.baseRefName, attempt: used + 1, of: max } };
   };
   /**
-   * Reads PR comments addressed to the factory into the feedback queue. Best-effort: trouble reading comments never stops delivery
-   * (requests from the job page still work). Only repository collaborators can instruct the factory; anyone else gets one polite reply.
+   * Which trusted comments are requests: an inline comment that starts a thread (replies are conversation: "Thanks!", follow-ups, answers),
+   * and the summary of a review that asks for changes. Approvals, plain COMMENTED summaries and dismissals are not requests; to ask for
+   * something in those, use a `/software-factory` command.
+   */
+  const isReviewComment = (c: PrComment): boolean =>
+    c.body.trim() !== "" && ((c.id.startsWith("rc:") && !c.parent) || (c.id.startsWith("rv:") && (c.state ?? "").toUpperCase() === "CHANGES_REQUESTED"));
+  /** A trusted reply on the thread of a request the factory asked about is the answer: it joins the request, which is queued again. */
+  const collectAnswer = (jobId: string, c: PrComment): boolean => {
+    if (!c.parent || !isTrusted(c.association)) return false;
+    const row = askedFeedback(d.db, jobId).find((f) => f.externalId === c.parent);
+    if (!row) return false;
+    if (!addFeedback(d.db, jobId, { source: "review", author: c.author, externalId: c.id, body: c.body, path: c.path, line: c.line, url: c.url, status: "ignored", note: `answer to request #${row.id}` })) return true;
+    answerFeedback(d.db, row, c.author, c.body);
+    record(jobId, "feedback.answered", `@${c.author} answered the question on request #${row.id}`, c.body.slice(0, 1500));
+    return true;
+  };
+  /**
+   * A reviewer's inline comment or review summary. Only people with write access are acted on (the same gate as commands). Anyone else is
+   * recorded as ignored, with the reason, and never reaches REMEDIATION. When the host cannot say whether the commenter has write access
+   * (Bitbucket without admin rights) the comment is not acted on and a maintainer is asked to repeat it.
+   */
+  const collectReview = async (gh: GitHubClient, repo: string, number: number, jobId: string, c: PrComment): Promise<void> => {
+    const base = { source: "review" as const, author: c.author, externalId: c.id, path: c.path, line: c.line, url: c.url, body: c.body };
+    if (isTrusted(c.association)) {
+      const row = addFeedback(d.db, jobId, base);
+      if (row) record(jobId, "feedback.requested", `review comment by @${c.author} (#${row.id})`, c.body.slice(0, 1500));
+      return;
+    }
+    const undetermined = c.association === UNDETERMINED;
+    const row = addFeedback(d.db, jobId, { ...base, status: "ignored", note: undetermined ? `could not determine whether @${c.author} has write access: asked a maintainer to repeat the request` : `@${c.author} cannot instruct the factory (${c.association.toLowerCase()}, not a collaborator)` });
+    if (!row) return;
+    record(jobId, "feedback.untrusted", `ignored a review comment by @${c.author}`, undetermined ? "the host did not say whether the commenter has write access: not acting (fail closed)" : `author_association ${c.association}: only owners, members and collaborators can instruct the factory`);
+    if (undetermined) await replyOnThread(gh, repo, number, row, "the Software Factory could not verify that you have write access to this repository, so this review comment was not acted on. A maintainer can repeat the request.");
+  };
+
+  /**
+   * Reads PR comments addressed to the factory into the feedback queue: `/software-factory` commands in any comment, and reviewers'
+   * inline comments and review summaries. Best-effort: trouble reading comments never stops delivery (requests from the job page still
+   * work). Only repository collaborators can instruct the factory; anyone else gets one polite reply (review comments: recorded only).
    */
   const collectComments = async (gh: GitHubClient, repo: string, number: number, jobId: string): Promise<void> => {
     let list;
     try { list = await gh.prComments(repo, number); } catch { return; }
     const reply = async (body: string) => { try { await gh.commentOnPr(repo, number, body); } catch { /* the request is still recorded */ } };
     for (const c of list) {
+      if (c.body.includes(FACTORY_MARK)) continue; // the factory's own reply on a thread
+      if (collectAnswer(jobId, c)) continue;
       const text = parseCommand(c.body);
-      if (text === null) continue;
+      if (text === null) {
+        if (isReviewComment(c)) await collectReview(gh, repo, number, jobId, c);
+        continue;
+      }
       const base = { source: "github" as const, author: c.author, externalId: c.id, path: c.path, line: c.line, url: c.url };
       if (!isTrusted(c.association)) {
-        if (addFeedback(d.db, jobId, { ...base, body: text || c.body, status: "ignored", note: `@${c.author} cannot instruct the factory (${c.association.toLowerCase()}, not a collaborator)` })) {
-          record(jobId, "feedback.untrusted", `ignored a ${COMMANDS[0]} comment by @${c.author}`, `author_association ${c.association}: only owners, members and collaborators can instruct the factory`);
-          await reply(`@${c.author} only people with write access to this repository can instruct the Software Factory, so this request was not acted on. A maintainer can repeat it.`);
+        const undetermined = c.association === UNDETERMINED;
+        if (addFeedback(d.db, jobId, { ...base, body: text || c.body, status: "ignored", note: undetermined ? `could not determine whether @${c.author} has write access` : `@${c.author} cannot instruct the factory (${c.association.toLowerCase()}, not a collaborator)` })) {
+          record(jobId, "feedback.untrusted", `ignored a ${COMMANDS[0]} comment by @${c.author}`, undetermined ? "the host did not say whether the commenter has write access: not acting (fail closed)" : `author_association ${c.association}: only owners, members and collaborators can instruct the factory`);
+          await reply(undetermined ? `@${c.author} the Software Factory could not verify that you have write access to this repository, so this request was not acted on. A maintainer can repeat it.` : `@${c.author} only people with write access to this repository can instruct the Software Factory, so this request was not acted on. A maintainer can repeat it.`);
         }
         continue;
       }
@@ -181,9 +225,17 @@ export function createDeliveryHandlers(d: DeliveryDeps) {
    */
   const feedbackHop = async (gh: GitHubClient, repo: string, number: number, jobId: string): Promise<StageResult | undefined> => {
     await collectComments(gh, repo, number, jobId);
-    const fresh = pendingFeedback(d.db, jobId);
-    const todo = [...applyingFeedback(d.db, jobId), ...fresh];
-    if (todo.length === 0) return undefined;
+    const all = pendingFeedback(d.db, jobId);
+    const applying = applyingFeedback(d.db, jobId);
+    if (applying.length + all.length === 0) return undefined;
+    // Commands and job-page requests go first, exactly as before. Reviewers' comments wait for their own pass (REVIEW_FEEDBACK), which spends a fix cycle.
+    const direct = [...applying, ...all].some((f) => f.source !== "review");
+    if (!direct) return reviewHop(gh, repo, number, jobId, applying, all);
+    // Review rows never ride this directed (no-cycle) hop: any already sent go back to the queue, so they take the REVIEW_FEEDBACK route
+    // (and spend their cycle) on a later hop, and the push for these requests cannot mark them done.
+    setFeedbackStatus(d.db, applying.filter((f) => f.source === "review").map((f) => f.id), "pending");
+    const fresh = all.filter((f) => f.source !== "review");
+    const todo = [...applying.filter((f) => f.source !== "review"), ...fresh];
     setFeedbackStatus(d.db, fresh.map((f) => f.id), "applying");
     if (fresh.length) {
       try { await gh.commentOnPr(repo, number, `**On it.** The Software Factory picked up ${fresh.length === 1 ? "this request" : `${fresh.length} requests`} and will push an update to this pull request:\n\n${fresh.map(quote).join("\n\n")}`); } catch { /* acknowledging is a courtesy */ }
@@ -192,16 +244,32 @@ export function createDeliveryHandlers(d: DeliveryDeps) {
     return { kind: "remediate", to: "REMEDIATION", reason: `${todo.length} change request(s) from ${who}`, output: { findings: todo.map(asFinding), feedback: todo.map((f) => f.id) } };
   };
 
+  /**
+   * Reviewers' comments send the job to REVIEW_FEEDBACK (a directed hop: it spends no cycle itself). REVIEW_FEEDBACK then remediates
+   * through REMEDIATION as an ordinary fix, which does spend a cycle against the shared cap.
+   */
+  const reviewHop = async (gh: GitHubClient, repo: string, number: number, jobId: string, applying: FeedbackRow[], fresh: FeedbackRow[]): Promise<StageResult> => {
+    const todo = [...applying, ...fresh];
+    setFeedbackStatus(d.db, fresh.map((f) => f.id), "applying");
+    if (fresh.length) {
+      try { await gh.commentOnPr(repo, number, `**On it.** The Software Factory picked up ${fresh.length === 1 ? "this review comment" : `${fresh.length} review comments`} and will reply on ${fresh.length === 1 ? "its thread" : "the threads"} when an update is pushed to this pull request:\n\n${fresh.map(quote).join("\n\n")}`); } catch { /* acknowledging is a courtesy */ }
+    }
+    const who = [...new Set(todo.map((f) => `@${f.author}`))].join(", ");
+    return { kind: "remediate", to: "REVIEW_FEEDBACK", reason: `${todo.length} review comment(s) from ${who}`, output: { feedback: todo.map((f) => f.id) } };
+  };
+
   /** What became of each request in the fix passes since it was sent: done, declined (with the implementer's reason) or left for a human. */
   const feedbackOutcomes = (jobId: string, rows: FeedbackRow[]): { lines: string[]; note: (id: number) => string; summary: string } => {
     const runs = d.db.select().from(stageExecutions).where(and(eq(stageExecutions.jobId, jobId), eq(stageExecutions.stage, "REMEDIATION"), eq(stageExecutions.outcome, "succeeded"))).orderBy(desc(stageExecutions.id)).all()
-      .map((r) => (r.outputJson ? JSON.parse(r.outputJson) : {}) as { rejected?: { id: string; reason: string }[]; deferred?: { id: string; reason: string }[]; summary?: string });
+      .map((r) => (r.outputJson ? JSON.parse(r.outputJson) : {}) as { rejected?: { id: string; reason: string }[]; deferred?: { id: string; reason: string }[]; accepted?: string[]; summary?: string });
     const notes = new Map<number, string>();
     for (const f of rows) {
       const fid = feedbackFindingId(f.id);
       const rej = runs.map((r) => r.rejected?.find((x) => x.id === fid)).find(Boolean);
       const def = runs.map((r) => r.deferred?.find((x) => x.id === fid)).find(Boolean);
-      notes.set(f.id, rej ? `Not changed: ${rej.reason}` : def ? `Left for a human: ${def.reason}` : "Done");
+      // A reviewer's comment is only reported as done when the implementer said it fixed that finding; silence is not a fix.
+      const unhandled = f.source === "review" && !runs.some((r) => r.accepted?.includes(fid));
+      notes.set(f.id, rej ? `Not changed: ${rej.reason}` : def ? `Left for a human: ${def.reason}` : unhandled ? NO_CHANGE : "Done");
     }
     const lines = rows.map((f) => `${quote(f)}\n\n**${notes.get(f.id)!.startsWith("Done") ? "✓ " : ""}${notes.get(f.id)}**`);
     return { lines, note: (id) => notes.get(id) ?? "Done", summary: runs[0]?.summary ?? "" };
@@ -209,8 +277,19 @@ export function createDeliveryHandlers(d: DeliveryDeps) {
 
   const prOf = (jobId: string): number | undefined => {
     const url = d.db.select().from(jobs).where(eq(jobs.id, jobId)).get()?.prUrl;
-    const m = url ? /\/pull\/(\d+)/.exec(url) : null;
+    const m = url ? /\/pull(?:-requests)?\/(\d+)/.exec(url) : null; // GitHub /pull/N, Bitbucket /pull-requests/N
     return m ? Number(m[1]) : undefined;
+  };
+
+  /**
+   * REVIEW_FEEDBACK: reviewers' comments (queued by feedbackHop as `applying`) become blocking findings and the job remediates through
+   * REMEDIATION. This hop spends a fix cycle against the shared cap; REMEDIATION then goes on to AUTOMATED_TESTING, both reviews and
+   * FINAL_VALIDATION, so everything re-runs before the (non-forced) push to the same PR.
+   */
+  const reviewFeedback: StageHandler = async (ctx) => {
+    const rows = applyingFeedback(d.db, ctx.job.id).filter((f) => f.source === "review");
+    if (rows.length === 0) return { kind: "remediate", to: "CI_VALIDATION", reason: "no review comments are waiting (they were applied or dropped); back to CI validation", output: {} };
+    return { kind: "remediate", reason: `${rows.length} review comment(s) to address`, output: { findings: rows.map(asFinding), feedback: rows.map((f) => f.id) } };
   };
 
   const pullRequestCreation: StageHandler = async (ctx) => {
@@ -237,8 +316,19 @@ export function createDeliveryHandlers(d: DeliveryDeps) {
         const applied = applyingFeedback(d.db, ctx.job.id);
         if (applied.length) {
           const o = feedbackOutcomes(ctx.job.id, applied);
-          await gh.commentOnPr(repo, pr.number, `**Updated by the Software Factory** with the requested changes (head ${headRef}). Checks passed and the reviews approved again.\n\n${o.lines.join("\n\n")}${o.summary ? `\n\n_What changed:_ ${o.summary}` : ""}`);
-          setFeedbackStatus(d.db, applied.map((f) => f.id), "done", o.note);
+          // Inline review comments are answered on their own threads; everything else (commands, job-page requests, review summaries) is answered here.
+          const threaded = applied.filter((f) => f.source === "review" && isThreaded(f.externalId));
+          const lines = o.lines.filter((_, i) => !threaded.includes(applied[i]!));
+          const update = `**Updated by the Software Factory** with the requested changes (head ${headRef}). Checks passed and the reviews approved again.\n\n${lines.join("\n\n")}${threaded.length ? `${lines.length ? "\n\n" : ""}_Replied on ${threaded.length === 1 ? "the review thread" : `${threaded.length} review threads`}._` : ""}${o.summary ? `\n\n_What changed:_ ${o.summary}` : ""}`;
+          try { await gh.commentOnPr(repo, pr.number, update); } catch (e) { if (applied.some((f) => f.source !== "review")) throw e; /* a failed courtesy comment never stops delivery of a review fix */ }
+          // Not "done" when nothing was recorded for it: it is closed as not applied, with that said, so it neither loops nor claims a fix.
+          const unrecorded = applied.filter((f) => o.note(f.id) === NO_CHANGE);
+          setFeedbackStatus(d.db, applied.filter((f) => !unrecorded.includes(f)).map((f) => f.id), "done", o.note);
+          setFeedbackStatus(d.db, unrecorded.map((f) => f.id), "ignored", `${NO_CHANGE}: repeat it with a /software-factory comment or on the job page`);
+          for (const f of applied.filter((x) => x.source === "review")) {
+            const note = o.note(f.id);
+            await replyOnThread(gh, repo, pr.number, f, note.startsWith("Done") ? `Done in ${headRef}.${o.summary ? ` ${o.summary}` : ""}` : note);
+          }
           record(ctx.job.id, "feedback.applied", `pushed ${applied.length} change request(s) to ${pr.url}`, applied.map((f) => `#${f.id}: ${o.note(f.id)}`).join("\n"));
         } else await gh.commentOnPr(repo, pr.number, `Updated by the Software Factory (head ${headRef}).`);
         await postHumanItems(gh, repo, pr.number, ctx.job.id, human);
@@ -405,6 +495,7 @@ export function createDeliveryHandlers(d: DeliveryDeps) {
 
   return {
     PULL_REQUEST_CREATION: pullRequestCreation,
+    REVIEW_FEEDBACK: reviewFeedback,
     CI_VALIDATION: ciValidation,
     MERGE_VALIDATION: mergeValidation,
     MERGING: merging,

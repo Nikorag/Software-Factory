@@ -40,6 +40,22 @@ export class FakeGitHub implements GitHubClient {
   /** Test-only: someone comments on the PR in GitHub. */
   humanComments(body: string, o: Partial<PrComment> = {}) { const n = this.prCommentList.length + 1; this.prCommentList.push({ id: `ic:${n}`, author: "jamie", association: "OWNER", body, url: `https://github.com/o/r/pull/1#issuecomment-${n}`, path: null, line: null, createdAt: new Date(Date.now() + n).toISOString(), ...o }); }
 
+  /** Replies the factory posted on inline review threads (`rc:` ids). */
+  replies: { commentId: string; body: string }[] = [];
+  async replyToThread(_repo: string, _n: number, commentId: string, body: string) { this.calls.push("replyToThread"); this.maybeFail("replyToThread"); this.replies.push({ commentId, body }); }
+  /** Test-only: a reviewer leaves an inline review comment (`rc:`), or a review summary with `review(..., { id: "rv:n" })`. */
+  inlineReview(body: string, o: Partial<PrComment> = {}) { const n = this.prCommentList.length + 1; this.humanComments(body, { id: `rc:${100 + n}`, path: "src/due.js", line: 1, ...o }); }
+  reviewSummary(body: string, o: Partial<PrComment> = {}) { const n = this.prCommentList.length + 1; this.humanComments(body, { id: `rv:${200 + n}`, state: "CHANGES_REQUESTED", ...o }); }
+  /**
+   * The factory must only ever reply: there is no resolve, dismiss, approve or merge on the client interface, and nothing here records one.
+   * Throws if any such operation exists on this fake or appears in the call log.
+   */
+  assertNoResolve() {
+    const forbidden = /resolve|dismiss|approve|merge/i;
+    const methods = Object.getOwnPropertyNames(Object.getPrototypeOf(this)).filter((m) => !m.startsWith("human") && m !== "assertNoResolve" && forbidden.test(m));
+    if (methods.length || this.calls.some((c) => forbidden.test(c))) throw new Error(`the factory called a forbidden operation: ${[...methods, ...this.calls.filter((c) => forbidden.test(c))].join(", ")}`);
+  }
+
   /** Test-only: what a person does in the GitHub UI. */
   humanMerges(number = 1) { const p = this.prs.find((x) => x.number === number)!; p.state = "MERGED"; p.mergedAt = new Date().toISOString(); }
   humanCloses(number = 1) { this.prs.find((x) => x.number === number)!.state = "CLOSED"; }

@@ -57,7 +57,7 @@ export function createConflictHandler(d: ConflictDeps, kit: ReturnType<typeof cr
     if (!d.github) return { kind: "needs_attention", reason: "merge-conflict resolution needs the pull request client, which is not configured" };
     const project = d.project(ctx.job.projectId);
     const prUrl = d.db.select().from(jobs).where(eq(jobs.id, ctx.job.id)).get()?.prUrl;
-    const number = prUrl ? Number(/\/pull\/(\d+)/.exec(prUrl)?.[1]) : NaN;
+    const number = prUrl ? Number(/\/pull(?:-requests)?\/(\d+)/.exec(prUrl)?.[1]) : NaN;
     if (!Number.isFinite(number)) return { kind: "fail", reason: "no pull request recorded for this job" };
     if (!p.info.branch.startsWith("factory/") || p.info.branch === project.defaultBranch) return { kind: "needs_attention", reason: `refusing to merge into "${p.info.branch}": only factory/* branches are updated` };
 
