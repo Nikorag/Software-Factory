@@ -270,6 +270,7 @@ describe.skipIf(!sandboxAvailable())("iterating on a raised pull request", () =>
     it("an answer given on the thread reaches the agent when the held job is resumed the generic way (retry, no resume stage), and the fix spends one cycle", async () => {
       const h = await harness({ timing: FAST });
       await until(h, () => job(h).stage === "MERGING");
+      const cyclesBefore = job(h).remediationAttempts;
       let asked = false, n = 0;
       h.claude.b.remediate = (cwd) => write(cwd, "src/due.js", `${FIXED}// pass ${++n}\n`);
       h.claude.b.remediation = () => asked
@@ -285,7 +286,7 @@ describe.skipIf(!sandboxAvailable())("iterating on a raised pull request", () =>
       const prompts = impl(h).filter((r) => r.prompt.includes("feedback:1"));
       expect(prompts).toHaveLength(2); // the question, then one fix: never a second pass for the same request
       expect(prompts.at(-1)!.prompt).toContain("Answer from @sam: Use UTC");
-      expect(job(h).remediationAttempts).toBe(1);
+      expect(job(h).remediationAttempts).toBe(cyclesBefore + 2); // the cycle spent on the question stays counted, plus the fix: not reset
     }, 120_000);
 
     it("a question on a review summary (no thread) cannot be answered there: it is closed with the question recorded and the user is told to repeat the request", async () => {
