@@ -1,4 +1,6 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { pushEvidenceBranch, manifestPath, type EvidenceManifest } from "../repo/evidence.js";
 import { createHash } from "node:crypto";
 import { and, asc, desc, eq, gt } from "drizzle-orm";
 import type { StageHandler, StageResult } from "../core/engine.js";
@@ -27,6 +29,8 @@ export interface DeliveryDeps extends StageKitDeps {
   /** Per-project host (GitHub or Bitbucket): repo slug, git credentials and branch protection. Absent = GitHub (as before). */
   hosts?: Hosts;
   push?: typeof pushBranch;
+  /** Pushes the visual-evidence screenshots to their own branch (injectable for tests). */
+  pushEvidence?: typeof pushEvidenceBranch;
   /** Automatic merge-conflict resolutions allowed per job (live), see `workflow.max_conflict_resolutions`. */
   maxConflictResolutions?: () => number;
   timing?: Partial<DeliveryTiming>;
@@ -211,6 +215,29 @@ export function createDeliveryHandlers(d: DeliveryDeps) {
     return m ? Number(m[1]) : undefined;
   };
 
+  /**
+   * Screenshots captured at final validation (projects with `visualCapture`) go to their own factory/evidence/<KEY> branch through the same safe
+   * push, never onto the change branch. Without a manifest nothing happens. A failed push never blocks the PR: it adds a plain note to the report.
+   */
+  const pushVisualEvidence = async (jobId: string, project: ProjectConfig): Promise<string> => {
+    const file = manifestPath(join(d.dataDir, "jobs", jobId));
+    if (!existsSync(file)) return "";
+    let m: EvidenceManifest;
+    try { m = JSON.parse(readFileSync(file, "utf8")) as EvidenceManifest; } catch { return ""; }
+    try {
+      const r = await (d.pushEvidence ?? pushEvidenceBranch)({
+        repo: project.repository, scratch: join(d.dataDir, "jobs", jobId, "visual", "evidence-wt"), branch: m.branch, files: m.files, defaultBranch: project.defaultBranch,
+        account: project.github.account, env: d.hosts && project.host === "bitbucket" ? await d.hosts.gitAuth(project) : undefined, git,
+      });
+      record(jobId, "visual.pushed", r.pushed ? `pushed ${m.files.length} screenshot(s) to ${m.branch}` : `${m.branch} already has these screenshots`);
+      return "";
+    } catch (e) {
+      const why = (e instanceof GitError || e instanceof PushRejected ? e.message : (e as Error).message).replace(/AUTHORIZATION: basic \S+/gi, "AUTHORIZATION: [REDACTED]").slice(0, 400);
+      record(jobId, "visual.push-failed", `screenshots were not pushed to ${m.branch}`, why);
+      return `\n\n> **Visual evidence: FAILED to attach.** The screenshots could not be pushed to \`${m.branch}\`, so the links above do not work: ${why}\n`;
+    }
+  };
+
   const pullRequestCreation: StageHandler = async (ctx) => {
     const p = await prepare(ctx.job);
     if (!p.ok) return p.stop;
@@ -223,6 +250,7 @@ export function createDeliveryHandlers(d: DeliveryDeps) {
       const reportRow = d.db.select().from(artifacts).where(and(eq(artifacts.jobId, ctx.job.id), eq(artifacts.kind, "completion-report"))).orderBy(asc(artifacts.id)).all().at(-1);
       let report = "";
       try { report = reportRow ? readFileSync(reportRow.path, "utf8") : ""; } catch { /* the PR is still worth raising */ }
+      report += await pushVisualEvidence(ctx.job.id, project);
       const existing = await gh.findPr(repo, p.info.branch);
       if (existing && existing.state !== "OPEN") {
         return { kind: "needs_attention", reason: `A pull request for ${p.info.branch} already exists and is ${existing.state} (${existing.url}). The factory will not reopen or replace it.` };

@@ -3,7 +3,7 @@ import { parse } from "yaml";
 import { z } from "zod";
 import { git as realGit, type GitFn } from "../repo/git.js";
 import { assertNoSecrets, ConfigError } from "./load.js";
-import { MAX_SKILLS, ProjectCommands, ProjectConfig, ProjectGithub, ProjectId, SkillRef } from "./schema.js";
+import { MAX_SKILLS, ProjectCommands, ProjectConfig, ProjectGithub, ProjectId, SkillRef, VisualCapture } from "./schema.js";
 import { cleanSkillText } from "./skills.js";
 
 /**
@@ -40,6 +40,7 @@ export const RepoFile = z.strictObject({
   github: ProjectGithub.strict().optional(),
   commands: ProjectCommands.strict().optional(),
   allowLoopback: z.boolean().optional(),
+  visualCapture: VisualCapture.strict().optional(),
   skills: z.array(RepoSkillRef).max(MAX_SKILLS).refine((l) => new Set(l.map((s) => s.name)).size === l.length, "a skill name is listed twice").optional(),
 });
 export type RepoFile = z.infer<typeof RepoFile>;
@@ -59,8 +60,8 @@ export function parseRepoFile(text: string, projectId: string): RepoFile {
   return r.data;
 }
 
-type Settable = Pick<ProjectConfig, "name" | "defaultBranch" | "github" | "commands" | "allowLoopback">;
-const pick = (p: Settable): Settable => ({ name: p.name, defaultBranch: p.defaultBranch, github: { ...p.github }, commands: { ...p.commands }, allowLoopback: p.allowLoopback });
+type Settable = Pick<ProjectConfig, "name" | "defaultBranch" | "github" | "commands" | "allowLoopback" | "visualCapture">;
+const pick = (p: Settable): Settable => ({ name: p.name, defaultBranch: p.defaultBranch, github: { ...p.github }, commands: { ...p.commands }, allowLoopback: p.allowLoopback, ...(p.visualCapture ? { visualCapture: { ...p.visualCapture, routes: [...p.visualCapture.routes] } } : {}) });
 const defined = <T extends object>(o: T | undefined): Partial<T> => Object.fromEntries(Object.entries(o ?? {}).filter(([, v]) => v !== undefined)) as Partial<T>;
 
 /** The precedence merge: what the file sets beats `base`; what it omits stays. Pure. */
@@ -71,6 +72,7 @@ export function mergeRepoFile(base: Settable, file: RepoFile): Settable {
     github: { ...base.github, ...defined(file.github) },
     commands: { ...base.commands, ...defined(file.commands) },
     allowLoopback: file.allowLoopback ?? base.allowLoopback,
+    ...((file.visualCapture ?? base.visualCapture) ? { visualCapture: file.visualCapture ?? base.visualCapture } : {}),
   };
 }
 
