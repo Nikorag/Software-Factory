@@ -12,6 +12,8 @@ export type Bucket = "pass" | "fail" | "pending" | "skipping" | "cancel";
  * `association` is GitHub's author_association (OWNER, MEMBER, COLLABORATOR, CONTRIBUTOR, NONE...), used to decide whose instructions count.
  */
 export interface PrComment { id: string; author: string; association: string; body: string; url: string; path: string | null; line: number | null; createdAt: string }
+/** One commit on a PR branch. `email`/`name` are the commit AUTHOR (not the committer); either may be empty when the host does not say. */
+export interface PrCommit { sha: string; email: string; name: string }
 export interface CheckInfo { name: string; workflow: string; bucket: Bucket; state: string; link: string }
 
 /** Everything delivery needs from GitHub. Note what is absent: there is no merge operation. The factory never merges. */
@@ -25,6 +27,8 @@ export interface GitHubClient {
   commentOnPr(repo: string, number: number, body: string): Promise<void>;
   /** Every comment on the PR (conversation, inline and review summaries), oldest first. */
   prComments(repo: string, number: number): Promise<PrComment[]>;
+  /** Every commit on the PR's branch, oldest first, with its author. Read-only. */
+  listPrCommits(repo: string, number: number): Promise<PrCommit[]>;
 }
 
 export class GitHubError extends Error {
@@ -122,6 +126,10 @@ export function createGhClient(opts: { account?: string; run?: GhExec } = {}): G
       } catch { return ""; }
     },
     async commentOnPr(repo, number, body) { await gh(["pr", "comment", String(number), "--repo", repo, "--body", clampGithubBody(body)]); },
+    async listPrCommits(repo, number) {
+      const out = await gh(["api", "--paginate", `repos/${repo}/pulls/${number}/commits`, "--jq", '.[] | {sha, email: (.commit.author.email // ""), name: (.commit.author.name // "")}']);
+      return out.split("\n").filter((l) => l.trim()).map((l) => { const j = JSON.parse(l) as Record<string, unknown>; return { sha: String(j.sha ?? ""), email: String(j.email ?? ""), name: String(j.name ?? "") }; });
+    },
     async prComments(repo, number) {
       // --paginate with a per-item --jq prints one JSON object per line across every page.
       const lines = async (path: string, jq: string) => (await gh(["api", "--paginate", path, "--jq", `.[] | ${jq}`])).split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l) as Record<string, unknown>);

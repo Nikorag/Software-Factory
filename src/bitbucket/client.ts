@@ -1,4 +1,4 @@
-import { GitHubError, type Bucket, type CheckInfo, type GitHubClient, type PrInfo } from "../github/client.js";
+import { GitHubError, type Bucket, type CheckInfo, type GitHubClient, type PrCommit, type PrInfo } from "../github/client.js";
 import type { Protection } from "../repo/inspect.js";
 import { authHeader, BB_API, type BbCredential } from "./auth.js";
 
@@ -108,6 +108,21 @@ export function createBitbucketClient(o: BitbucketClientOptions): BitbucketClien
     // Not yet: Bitbucket comments carry no equivalent of GitHub's author_association, so the factory cannot tell whether a commenter
     // may instruct it. Bitbucket projects take change requests from the job page only.
     async prComments() { return []; },
+    async listPrCommits(repo, number) {
+      // Bitbucket gives the commit author as a raw "Name <email>" string.
+      const out: PrCommit[] = [];
+      let next: string | undefined = `${prs(repo)}/${number}/commits?pagelen=100`;
+      for (let page = 0; next && page < 50; page++) {
+        const j: Raw = await must(next);
+        for (const c of (j.values ?? []) as Raw[]) {
+          const raw = String(c.author?.raw ?? "");
+          const m = /^(.*?)\s*<([^>]*)>\s*$/.exec(raw);
+          out.push({ sha: String(c.hash ?? ""), name: m ? m[1]! : raw, email: m ? m[2]! : "" });
+        }
+        next = typeof j.next === "string" && j.next.startsWith(base) ? j.next.slice(base.length) : undefined;
+      }
+      return out.reverse(); // Bitbucket lists newest first
+    },
     async repository(repo) { const j = await must(`/repositories/${repo}`); return { name: String(j.full_name ?? repo), isPrivate: Boolean(j.is_private), mainBranch: j.mainbranch?.name ?? null }; },
     async protection(repo, branch): Promise<Protection> {
       const r = await call(`/repositories/${repo}`);

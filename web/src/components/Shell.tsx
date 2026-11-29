@@ -17,7 +17,7 @@ import { openJobs } from "@/lib/projects";
 import { useIsMobile } from "@/hooks/useMediaQuery";
 import { cn } from "@/lib/utils";
 
-const TITLES: Record<string, string> = { "/": "All projects", "/board": "Board", "/jobs": "All jobs", "/health": "Factory health", "/settings": "Settings", "/setup": "Setup" };
+const TITLES: Record<string, string> = { "/": "All projects", "/board": "Board", "/jobs": "All jobs", "/metrics": "Outcome metrics", "/health": "Factory health", "/settings": "Settings", "/setup": "Setup" };
 
 export function Shell() {
   const { data: o, error, updatedAt, reload } = usePoll((signal) => api<Overview>("/api/overview", signal), 3000);
