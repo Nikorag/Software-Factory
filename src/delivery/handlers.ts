@@ -15,6 +15,7 @@ import { WorktreeError } from "../repo/worktrees.js";
 import { conflictAttempts, DEFAULT_MAX_CONFLICT_RESOLUTIONS } from "../implement/conflicts.js";
 import { deferrals, openTasks, triage } from "../implement/history.js";
 import { readSpecBundle } from "../speckit/artifacts.js";
+import { recordPrCreated, recordPrOutcome } from "../service/outcomes.js";
 import { addFeedback, applyingFeedback, answerFeedback, askedFeedback, asFinding, COMMANDS, dropOpenFeedback, feedbackFindingId, isThreaded, isTrusted, parseCommand, pendingFeedback, quote, replyOnThread, setFeedbackStatus, UNDETERMINED, type FeedbackRow } from "../core/feedback.js";
 
 export interface DeliveryTiming { ciPollMs: number; ciMaxMs: number; noCiGraceMs: number; mergePollMs: number; mergeMaxMs: number }
@@ -342,6 +343,7 @@ export function createDeliveryHandlers(d: DeliveryDeps) {
         const humanSection = human.length ? `\n\n${HUMAN_HEADING}\n${human.join("\n")}` : "";
         pr = await gh.createPr(repo, { head: p.info.branch, base: project.defaultBranch, title: `${p.issue.identifier}: ${p.issue.title}`, body: fitPrBody({ summary: summary ? `${summary}\n\n` : "", report: report || `Implements ${p.issue.identifier}.`, human: humanSection, footer: FOOTER(p.issue.identifier, p.issue.url) }) });
         markPosted(ctx.job.id, human);
+        recordPrCreated(d.db, ctx.job.id, pr); // time-to-PR is measured to this
       }
       d.db.update(jobs).set({ prUrl: pr.url }).where(eq(jobs.id, ctx.job.id)).run();
       try { d.onPrReady?.(d.db.select().from(jobs).where(eq(jobs.id, ctx.job.id)).get() ?? ctx.job, pr.url); } catch { /* notifications never affect delivery */ }
@@ -429,7 +431,7 @@ export function createDeliveryHandlers(d: DeliveryDeps) {
       const repo = await repoSlug(project, git);
       const gh = d.github(project);
       const pr = await gh.getPr(repo, number);
-      if (pr.state === "CLOSED") { dropOpenFeedback(d.db, ctx.job.id, "the pull request was closed without merging"); return { kind: "fail", reason: `The pull request was closed without merging (${pr.url}).` }; }
+      if (pr.state === "CLOSED") { await recordPrOutcome(d.db, gh, repo, ctx.job.id, pr); dropOpenFeedback(d.db, ctx.job.id, "the pull request was closed without merging"); return { kind: "fail", reason: `The pull request was closed without merging (${pr.url}).` }; }
       if (pr.mergeable === "CONFLICTING") return conflictHop(ctx.job.id, pr);
       if (pr.state === "OPEN") { const f = await feedbackHop(gh, repo, number, ctx.job.id); if (f) return f; }
       const [owner, name] = repo.split("/") as [string, string];
@@ -460,12 +462,12 @@ export function createDeliveryHandlers(d: DeliveryDeps) {
       const gh = d.github(project);
       const pr = await gh.getPr(repo, number);
       if (pr.state === "MERGED") {
-        record(ctx.job.id, "pr.merged", pr.url, `merged by a human at ${pr.mergedAt}`);
+        await recordPrOutcome(d.db, gh, repo, ctx.job.id, pr); // pr.merged decision + commit authorship
         const dropped = dropOpenFeedback(d.db, ctx.job.id, "the pull request was merged before this request was applied");
         if (dropped) record(ctx.job.id, "feedback.dropped", `${dropped} change request(s) not applied`, "the pull request was merged first");
         return { kind: "ok", output: { merged: true, mergedAt: pr.mergedAt } };
       }
-      if (pr.state === "CLOSED") { dropOpenFeedback(d.db, ctx.job.id, "the pull request was closed without merging"); return { kind: "fail", reason: `The pull request was closed without merging (${pr.url}).` }; }
+      if (pr.state === "CLOSED") { await recordPrOutcome(d.db, gh, repo, ctx.job.id, pr); dropOpenFeedback(d.db, ctx.job.id, "the pull request was closed without merging"); return { kind: "fail", reason: `The pull request was closed without merging (${pr.url}).` }; }
       if (pr.mergeable === "CONFLICTING") return conflictHop(ctx.job.id, pr); // the target moved while a human was deciding
       const f = await feedbackHop(gh, repo, number, ctx.job.id);
       if (f) return f;

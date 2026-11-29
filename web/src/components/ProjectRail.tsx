@@ -1,5 +1,5 @@
 import { NavLink, useNavigate } from "react-router-dom";
-import { Activity, Bell, Columns3, GitBranch, Settings as SettingsIcon, Plus, X } from "lucide-react";
+import { Activity, BarChart3, Bell, Columns3, GitBranch, Settings as SettingsIcon, Plus, X } from "lucide-react";
 import { useEffect, useRef } from "react";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { inHubMode } from "@/lib/api";
@@ -101,7 +101,7 @@ export function ProjectRail({ open, onClose, overview: o, projects, jobs, projec
       </div>
 
       <nav aria-label="Factory" className="flex shrink-0 flex-col gap-0.5 border-t border-line p-2">
-        {([["/board", "Board", Columns3], ["/jobs", "All jobs", GitBranch], ["/notifications", "Notifications", Bell], ["/health", "Factory health", Activity], ["/settings", "Settings", SettingsIcon]] as const).map(([to, label, Icon]) => (
+        {([["/board", "Board", Columns3], ["/jobs", "All jobs", GitBranch], ["/metrics", "Metrics", BarChart3], ["/notifications", "Notifications", Bell], ["/health", "Factory health", Activity], ["/settings", "Settings", SettingsIcon]] as const).map(([to, label, Icon]) => (
           <NavLink key={to} to={to} className={({ isActive }) => cn(row, "min-h-[34px] text-[#C4C4CC] max-md:min-h-11", isActive && "bg-accent text-foreground")}>
             <Icon className="size-[15px]" aria-hidden />{label}
             {to === "/health" && o && o.health.length ? <span className="ml-auto size-[7px] rounded-full" style={{ background: o.health.every((h) => h.status === "ok") ? TONE.ok : TONE.wait }} aria-label={o.health.every((h) => h.status === "ok") ? "all checks passing" : "a check needs attention"} /> : null}

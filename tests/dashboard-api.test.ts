@@ -354,3 +354,51 @@ describe("controls", () => {
     expect((await post(app, `/api/jobs/${healthy.id}/retry`)).statusCode).toBe(409);
   });
 });
+
+describe("outcome metrics routes", () => {
+  const seed = () => {
+    const s = setup();
+    const a = s.job("JAM-1"), b = s.job("JAM-2");
+    s.db.update(jobs).set({ status: "failed", stage: "IMPLEMENTATION", lastError: 'broke, "badly"\nsecond line' }).where(eq(jobs.id, b.id)).run();
+    s.db.update(jobs).set({ createdAt: new Date("2026-11-10T12:00:00Z") }).where(eq(jobs.id, a.id)).run();
+    s.db.update(jobs).set({ createdAt: new Date("2026-11-20T12:00:00Z") }).where(eq(jobs.id, b.id)).run();
+    s.db.insert(decisions).values({ jobId: a.id, kind: "pr.merged", decision: "u", actor: "factory" }).run();
+    s.db.insert(agentInvocations).values({ jobId: a.id, agent: "claude-code", model: "opus" }).run();
+    return s;
+  };
+  it("GET /api/metrics returns the report with filter options, needs no token, and applies filters", async () => {
+    const { app } = seed();
+    const all = (await get(app, "/api/metrics")).json();
+    expect(all.totals).toMatchObject({ jobs: 2, merged: 1, mergeRate: 1, failed: 1 });
+    expect(all.projects).toEqual(["p"]);
+    expect(all.modelConfigs).toEqual(["claude-code / opus"]);
+    expect(all.byProject[0]).toMatchObject({ key: "p", jobs: 2 });
+    expect(all.failureReasons[0]).toMatchObject({ stage: "IMPLEMENTATION", count: 1 });
+    expect((await get(app, "/api/metrics?project=nope")).json().totals.jobs).toBe(0);
+    expect((await get(app, "/api/metrics?modelConfig=claude-code%20%2F%20opus")).json().totals.jobs).toBe(1);
+    expect((await get(app, "/api/metrics?from=2026-11-15")).json().totals.jobs).toBe(1);
+    expect((await get(app, "/api/metrics?from=2026-11-10&to=2026-11-10")).json().totals.jobs).toBe(1);
+    expect((await get(app, "/api/metrics?project=p&modelConfig=claude-code%20%2F%20opus&from=2026-11-15")).json().totals.jobs).toBe(0);
+  });
+  it("rejects malformed dates with 400 on both endpoints", async () => {
+    const { app } = seed();
+    for (const url of ["/api/metrics?from=banana", "/api/metrics?to=2026-02-31", "/api/metrics.csv?from=banana", "/api/metrics.csv?from=2026-11-20&to=2026-11-10"]) {
+      const r = await get(app, url);
+      expect(r.statusCode, url).toBe(400);
+      expect(r.json().error).toMatch(/from|to/);
+    }
+  });
+  it("GET /api/metrics.csv returns an escaped CSV attachment honouring the same filters", async () => {
+    const { app } = seed();
+    const r = await get(app, "/api/metrics.csv");
+    expect(r.statusCode).toBe(200);
+    expect(r.headers["content-type"]).toMatch(/^text\/csv/);
+    expect(r.headers["content-disposition"]).toMatch(/^attachment; filename="factory-metrics-\d{4}-\d{2}-\d{2}\.csv"$/);
+    expect(r.body.split("\r\n")[0]).toMatch(/^section,key,detail,count,jobs,/);
+    expect(r.body).toContain('failure_reason,IMPLEMENTATION,"broke, ""badly""",1');
+    expect(r.body).not.toContain("second line"); // only the first line of an error is kept
+    const filtered = await get(app, "/api/metrics.csv?from=2026-11-15");
+    expect(filtered.body).toContain("total,all,,,1,1,");
+    expect(filtered.body).not.toContain("agent_failure");
+  });
+});

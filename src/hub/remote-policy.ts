@@ -18,6 +18,7 @@ export const RULES: readonly Rule[] = [
   // ---- reads: overview, jobs, logs, board, settings, status ----
   ...allow("GET",
     "/api/overview", "/api/health", "/api/jobs", "/api/jobs/:id", "/api/jobs/:id/invocations/:iid/conversation", "/api/jobs/:id/invocations/:iid/log",
+    "/api/metrics", "/api/metrics.csv", // aggregates of job data; read-only
     "/api/projects", "/api/projects/:id/lessons", "/api/tasks/:id", "/api/board",
     "/api/settings/global", "/api/setup", "/api/setup/github", "/api/setup/linear", "/api/update",
     // Read-only views of integration state. They report names/flags (hasToken, secretSet, connected), never a secret value.
