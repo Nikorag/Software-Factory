@@ -4,7 +4,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/Nikorag/Software-Factory/main/install.sh | bash
 #
 # What it does (nothing needs sudo, and nothing outside the places listed here is touched):
-#   1. checks that macOS, git, Node 22+, Python 3.11+, uv, Spec Kit, Claude Code (signed in) and the GitHub CLI (signed in) are
+#   1. checks that macOS or Linux (with bubblewrap installed and working: the sandbox for project commands), git, Node 22+, Python 3.11+, uv, Spec Kit, Claude Code (signed in) and the GitHub CLI (signed in) are
 #      all present, and if anything is missing prints exactly how to install it and stops before changing anything
 #      (the GitHub CLI is only a warning: Bitbucket projects use a token instead)
 #   2. downloads the factory into  $FACTORY_HOME/app        (default ~/.software-factory/app)
@@ -50,8 +50,18 @@ main() {
   need() { BAD+=("$1"); HOWTO+=("$2"); } # need "what is wrong" "how to fix it"
   have() { command -v "$1" >/dev/null 2>&1; }
 
-  if [ "$(uname -s)" = "Darwin" ]; then pass "macOS"; else need "macOS is required (found $(uname -s))" "Project commands run inside macOS sandbox-exec and the factory refuses to run them unconfined. There is no Linux or Windows support yet."; fi
-  if have git; then pass "git"; else need "git is not installed" "xcode-select --install"; fi
+  # Project commands run inside a sandbox and the factory refuses to run them unconfined: sandbox-exec on macOS, bubblewrap on Linux.
+  local OS; OS="$(uname -s)"
+  if [ "$OS" = "Darwin" ]; then pass "macOS"
+  elif [ "$OS" = "Linux" ]; then
+    pass "Linux"
+    # Run bwrap for real (same flags the factory uses): present but unable to create namespaces (e.g. Ubuntu 24.04 AppArmor) is a failure.
+    local BWRAP_HINT="Debian/Ubuntu: sudo apt install bubblewrap   Fedora: sudo dnf install bubblewrap   Arch: sudo pacman -S bubblewrap"
+    if ! have bwrap; then need "bubblewrap ('bwrap', the project-command sandbox) is not installed" "$BWRAP_HINT"
+    elif bwrap --die-with-parent --unshare-pid --unshare-net --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp true >/dev/null 2>&1; then pass "bubblewrap (sandbox)"
+    else need "bubblewrap is installed but cannot create its sandbox (unprivileged user namespaces are blocked)" "On Ubuntu 24.04: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0  (or add an AppArmor profile for bwrap); in a container, allow user namespaces"; fi
+  else need "macOS or Linux is required (found $OS)" "Project commands run inside a sandbox (macOS sandbox-exec, Linux bubblewrap) and the factory refuses to run them unconfined. Windows is not supported."; fi
+  if have git; then pass "git"; else need "git is not installed" "$([ "$OS" = Darwin ] && echo 'xcode-select --install' || echo 'install git with your package manager (e.g. sudo apt install git)')"; fi
   if have node; then
     local NODE_MAJOR; NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)"
     if [ "$NODE_MAJOR" -ge 22 ]; then pass "Node.js $(node -v)"; else need "Node.js 22 or newer is required (found $(node -v))" "brew install node   (or https://nodejs.org)"; fi

@@ -12,6 +12,7 @@ import { cn } from "@/lib/utils";
 function state(f: Feedback): { label: string; tone: string; Icon: typeof CheckCircle2; detail?: string } {
   if (f.status === "pending") return { label: "Queued", tone: "text-muted-foreground", Icon: CircleDashed, detail: "Picked up at the factory's next check of the pull request." };
   if (f.status === "applying") return { label: "Working on it", tone: "text-run", Icon: Loader2 };
+  if (f.status === "asked") return { label: "Waiting for an answer", tone: "text-loop", Icon: CircleDashed, detail: f.note ?? undefined };
   if (f.status === "ignored") return { label: "Not applied", tone: "text-muted-foreground", Icon: XCircle, detail: f.note ?? undefined };
   const note = f.note ?? "Done";
   if (note.startsWith("Not changed: ")) return { label: "Declined", tone: "text-loop", Icon: XCircle, detail: note.slice("Not changed: ".length) };
@@ -64,7 +65,7 @@ export function RequestChanges({ jobId, feedback, open, github, locked, onSent }
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
                     <span className={cn("inline-flex items-center gap-1 font-medium", s.tone)}><s.Icon className={cn("size-3.5", f.status === "applying" && "anim animate-spin")} aria-hidden />{s.label}</span>
                     <span aria-hidden className="max-md:hidden">·</span>
-                    <span>{f.source === "github" ? `@${f.author} on the PR` : "from this page"}</span>
+                    <span>{f.source !== "dashboard" ? `@${f.author} on the PR` : "from this page"}</span>
                     {f.path ? <><span aria-hidden className="max-md:hidden">·</span><code className="break-all font-mono">{f.path}{f.line ? `:${f.line}` : ""}</code></> : null}
                     {f.at ? <><span aria-hidden className="max-md:hidden">·</span><span>{ago(f.at)}</span></> : null}
                     {url ? <a href={url} target="_blank" rel="noopener noreferrer" className="ml-auto inline-flex items-center gap-1 hover:underline max-md:min-h-11">comment<ExternalLink className="size-3" aria-hidden /></a> : null}

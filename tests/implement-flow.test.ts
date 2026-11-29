@@ -115,7 +115,7 @@ describe.skipIf(!sandboxAvailable())("preconditions", () => {
       handlers: createContext(h.ctx.config, { db: h.ctx.handle, logger: pino({ level: "silent" }), linear: h.linear, agents: { anthropic: h.claude, local: h.claude }, runCommand: async () => { throw new SandboxUnavailable(); } }).handlers });
     await e.tick();
     expect(job(h)).toMatchObject({ stage: "NEEDS_ATTENTION" });
-    expect(job(h).lastError).toMatch(/sandbox-exec is not available/);
+    expect(job(h).lastError).toMatch(/sandbox is not available/);
   });
   it("retries when the implementer finishes without changing any code", async () => {
     const h = await harness();

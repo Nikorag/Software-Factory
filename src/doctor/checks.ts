@@ -7,6 +7,7 @@ import { createRegistry } from "../plugins/builtin/index.js";
 import type { PluginRegistry } from "../plugins/registry.js";
 import { instanceOfRoute } from "../plugins/routes.js";
 import { instancesInUse, type InstanceUse } from "../plugins/usage.js";
+import { currentBackend, type SandboxBackend } from "../exec/sandbox.js";
 import { findBinary } from "../speckit/tools.js";
 import { resolveSecret } from "../service/secrets.js";
 import { createLinearClient, type LinearClient } from "../linear/client.js";
@@ -135,6 +136,14 @@ export async function checkLinear(config: LoadedConfig, clientOverride?: LinearC
   }
 }
 
+/** Project commands run only in the platform's sandbox. On Linux this runs bwrap for real: present but unable to create namespaces fails. */
+export function checkSandbox(backend: Pick<SandboxBackend, "name" | "hint" | "available"> | null = currentBackend() ?? null): CheckResult {
+  if (!backend) return { name: "sandbox", status: "fail", detail: `no sandbox backend for ${process.platform}: only macOS and Linux are supported` };
+  return backend.available()
+    ? { name: "sandbox", status: "ok", detail: `${backend.name} available: project code runs confined` }
+    : { name: "sandbox", status: "fail", detail: `${backend.name} is missing or cannot run: ${backend.hint}` };
+}
+
 export async function runDoctor(config: LoadedConfig, fetchImpl: typeof fetch = fetch, registry: PluginRegistry = createRegistry()): Promise<CheckResult[]> {
   const memGb = Math.round(totalmem() / 1024 ** 3);
   const results: CheckResult[] = [
@@ -145,6 +154,7 @@ export async function runDoctor(config: LoadedConfig, fetchImpl: typeof fetch = 
     await tool("gh", "gh", ["--version"]),
     await checkGitHubAuth(),
     await tool("claude", "claude", ["--version"]),
+    checkSandbox(),
     ...(config.factory.workflow.planning_mode === "speckit" ? [await tool("specify (SpecKit)", findBinary("specify") ?? "specify", ["--version"], false)] : []), // only the speckit planning mode needs it
     ...(await pluginChecks(config, fetchImpl, registry)),
     ...reviewerIndependence(config),

@@ -113,10 +113,14 @@ export function retryJob(db: FactoryDb, id: string, actor: string, resumeAt?: St
     if (!job) throw new JobError(`no such job ${id}`);
     const held = HELD.includes(job.stage);
     if (!held) throw new JobError(`job is not retryable (stage ${job.stage}, status ${job.status})`);
-    const resume = resumeAt ?? ((job.heldFromStage ?? "DISCOVERED") as StageName);
+    // A job stopped to ask a reviewer a question resumes at the delivery poll, which is what reads the reviewer's answer from the thread.
+    // Its review-feedback cycle is already spent and stays counted (the shared cap is not reset by an answer).
+    const asking = !resumeAt && job.heldFromStage === "REMEDIATION" && (job.lastError ?? "").startsWith("The implementer cannot act on")
+      && tx.select({ id: prFeedback.id }).from(prFeedback).where(and(eq(prFeedback.jobId, id), eq(prFeedback.status, "asked"))).get() !== undefined;
+    const resume = resumeAt ?? (asking ? "CI_VALIDATION" : ((job.heldFromStage ?? "DISCOVERED") as StageName));
     const before = fixCycleHistory(tx, id);
     try {
-      tx.update(jobs).set({ stage: resume, status: "queued", heldFromStage: null, stageAttempts: 0, remediationAttempts: 0, cancelRequested: false, lastError: null, notBefore: null, archivedAt: null, updatedAt: new Date() })
+      tx.update(jobs).set({ stage: resume, status: "queued", heldFromStage: null, stageAttempts: 0, ...(asking ? {} : { remediationAttempts: 0 }), cancelRequested: false, lastError: null, notBefore: null, archivedAt: null, updatedAt: new Date() })
         .where(eq(jobs.id, id)).run();
     } catch (e) {
       throw new JobError(`cannot retry: another active job exists for this issue (${(e as Error).message})`);

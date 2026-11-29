@@ -31,6 +31,29 @@ describe("createGhClient (argument building and parsing; verified field names fr
     for (const c of calls) expect(c.slice(0, 2)).toEqual(["api", "--paginate"]);
     expect(calls.map((c) => c[2])).toEqual(["repos/o/r/issues/5/comments", "repos/o/r/pulls/5/comments", "repos/o/r/pulls/5/reviews"]);
   });
+  it("prComments carries a thread reply's parent and a review summary's state; the jq asks GitHub for them", async () => {
+    const { run, calls } = fake({
+      "pulls/5/comments": `{"id":23,"author":"sam","association":"MEMBER","body":"and here too","url":"u","createdAt":"2026-11-27T10:00:01Z","path":"src/a.ts","line":9,"parent":22}\n`,
+      "pulls/5/reviews": `{"id":34,"author":"sam","association":"MEMBER","body":"please change","url":"u","createdAt":"2026-11-27T10:00:02Z","state":"CHANGES_REQUESTED"}\n`,
+    });
+    const list = await createGhClient({ run }).prComments("o/r", 5);
+    expect(list.find((c) => c.id === "rc:23")).toMatchObject({ parent: "rc:22", path: "src/a.ts", line: 9 });
+    expect(list.find((c) => c.id === "rv:34")).toMatchObject({ state: "CHANGES_REQUESTED" });
+    expect(list.find((c) => c.id === "rv:34")!.parent).toBeUndefined();
+    expect(calls.find((c) => c[2] === "repos/o/r/pulls/5/comments")!.join(" ")).toContain("in_reply_to_id");
+    expect(calls.find((c) => c[2] === "repos/o/r/pulls/5/reviews")!.join(" ")).toContain("state");
+  });
+  it("replyToThread posts to the replies endpoint of an inline comment, and nothing else", async () => {
+    const { run, calls } = fake({});
+    const c = createGhClient({ run });
+    await c.replyToThread("o/r", 5, "rc:77", "Done in abc.");
+    expect(calls).toEqual([["api", "--method", "POST", "repos/o/r/pulls/5/comments/77/replies", "-f", "body=Done in abc."]]);
+    await expect(c.replyToThread("o/r", 5, "rv:9", "x")).rejects.toThrow(/only inline review comments/); // a review summary has no thread
+    await expect(c.replyToThread("o/r", 5, "ic:9", "x")).rejects.toBeInstanceOf(GitHubError);
+    expect(calls).toHaveLength(1);
+    // Nothing on the client can resolve, dismiss, approve or merge.
+    expect(Object.keys(c).filter((k) => /resolve|dismiss|approve|merge/i.test(k))).toEqual([]);
+  });
   it("findPr asks for the head branch across all states, prefers the open PR, and ignores other branches", async () => {
     const { run, calls } = fake({ "pr list": JSON.stringify([pr({ number: 3, state: "CLOSED" }), pr({ number: 9 }), pr({ number: 4, headRefName: "other" })]) });
     const p = await createGhClient({ run }).findPr("o/r", "factory/JAM-1");
