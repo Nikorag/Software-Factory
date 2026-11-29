@@ -1,7 +1,6 @@
 import { useEffect, useState } from "react";
 import { CheckCircle2 } from "lucide-react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
-import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -9,6 +8,7 @@ import { api, send } from "@/lib/api";
 import { withTracker } from "@/lib/trackers";
 import type { GhAccounts, GithubIssuesMapping, TeamAudit } from "@/lib/types";
 import { usePoll } from "@/hooks/usePoll";
+import { CreateMissing } from "./CreateMissing";
 
 const STATUSES: [string, string, string][] = [
   ["readyForSpecification", "Ready for specification", "The pickup status: automatic mode picks up issues with this status label and the opt-in label."],
@@ -44,8 +44,8 @@ export function GithubIssuesSetup({ onChanged, onTeams, trackerId, defaultId = "
   useEffect(() => { setDraft(null); }, [trackerId]);
 
   const save = async () => { const r = await send("PUT", g("/api/github-issues/mapping"), draft); if (r.ok) { setMsg({ ok: true, text: "Saved. Applied immediately." }); setDraft(null); void reloadMap(); void reloadTeams(); void reloadWho(); onChanged?.(); } else setMsg({ ok: false, text: r.error }); };
-  const create = async (repo: string) => {
-    const r = await send<{ created: string[]; failed: { action: string; error: string }[] }>("POST", s(`/api/setup/linear/${encodeURIComponent(repo)}/create`)); // owner/name has a slash: it must be encoded to stay one path segment
+  const create = async (repo: string, includeOptional: boolean) => {
+    const r = await send<{ created: string[]; failed: { action: string; error: string }[] }>("POST", s(`/api/setup/linear/${encodeURIComponent(repo)}/create`), { includeOptional }); // owner/name has a slash: it must be encoded to stay one path segment
     setMsg(r.ok ? { ok: r.data.failed.length === 0, text: `Created: ${r.data.created.join(", ") || "nothing"}${r.data.failed.length ? `. Failed: ${r.data.failed.map((f) => `${f.action} (${f.error})`).join("; ")}` : ""}` } : { ok: false, text: r.error });
     void reloadTeams();
   };
@@ -104,10 +104,7 @@ export function GithubIssuesSetup({ onChanged, onTeams, trackerId, defaultId = "
             <div key={t.key} className="rounded-md border p-3 text-sm">
               <div className="flex items-center gap-2"><b>{t.key}</b><span className="text-muted-foreground">{t.projects.length} milestone(s)</span><span className="flex-1" />
                 {missing.length === 0 ? <span className="flex items-center gap-1 text-ok"><CheckCircle2 className="size-4" />ready</span> : (
-                  <AlertDialog><AlertDialogTrigger asChild><Button size="sm" variant="outline">Create {missing.length} missing</Button></AlertDialogTrigger>
-                    <AlertDialogContent><AlertDialogHeader><AlertDialogTitle>Create labels in {t.key}?</AlertDialogTitle>
-                      <AlertDialogDescription>This adds these labels to the repository (it never edits or deletes anything): {missing.map((m) => m.name).join(", ")}.</AlertDialogDescription></AlertDialogHeader>
-                      <AlertDialogFooter><AlertDialogCancel>Not now</AlertDialogCancel><AlertDialogAction onClick={() => void create(t.key)}>Create them</AlertDialogAction></AlertDialogFooter></AlertDialogContent></AlertDialog>
+                  <CreateMissing title={`Create labels in ${t.key}?`} adds="This adds these labels to the repository" missing={missing} onCreate={(o) => void create(t.key, o)} />
                 )}</div>
               {missing.length ? <div className="mt-1 text-xs text-muted-foreground">Missing: {missing.map((m) => `${m.name}${m.required ? "" : " (optional)"}`).join(", ")}</div> : null}
             </div>

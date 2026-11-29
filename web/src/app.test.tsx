@@ -533,6 +533,26 @@ describe("settings and setup", () => {
     expect(await screen.findByText("Connect your issue tracker")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Continue" })).toBeDisabled(); // no key yet
   });
+  it("creates only the required statuses and labels unless you tick the optional ones", async () => {
+    const team = (required: boolean) => ({ key: "SLA", name: "Slav", projects: ["p"], audit: { ok: !required, statuses: [...(required ? [{ name: "Blocked", required: true }] : []), { name: "Merging", required: false }], labels: [{ name: "factory:feature", required: false }] } });
+    routes = { "/api/overview": overview(), "/api/projects": { projects: [] }, "/api/setup": setupInfo, "/api/setup/linear": { teams: [team(true)] }, "/api/setup/linear/SLA/create": { ok: true, created: [], failed: [] },
+      "/api/health": { system: overview().system, health: [], scheduler: null } };
+    app("/setup");
+    await userEvent.click(await screen.findByRole("button", { name: /^Continue/ }));
+    await userEvent.click(await screen.findByRole("button", { name: "Create 3 missing" }));
+    expect(screen.getByText(/never edits or deletes anything\): Blocked\./)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Create them" }));
+    await waitFor(() => expect(calls.find((c) => c.url === "/api/setup/linear/SLA/create")?.body).toBe(JSON.stringify({ includeOptional: false })));
+    calls = [];
+    routes["/api/setup/linear"] = { teams: [team(false)] };                                                       // only optional ones left
+    cleanup(); app("/setup");
+    await userEvent.click(await screen.findByRole("button", { name: /^Continue/ }));
+    await userEvent.click(await screen.findByRole("button", { name: "Create 2 missing" }));
+    expect(screen.getByRole("button", { name: "Create them" })).toBeDisabled();                                    // nothing to create until you opt in
+    await userEvent.click(screen.getByRole("checkbox", { name: /Also create the optional ones/ }));
+    await userEvent.click(screen.getByRole("button", { name: "Create them" }));
+    await waitFor(() => expect(calls.find((c) => c.url === "/api/setup/linear/SLA/create")?.body).toBe(JSON.stringify({ includeOptional: true })));
+  });
   it("opens the editor for the project named in the link", async () => {
     routes = { "/api/overview": overview(), "/api/projects": { projects: [proj, { ...proj, id: "bare", name: "Bare", githubRepo: "me/bare", commands: {} }] }, "/api/setup": setupInfo, "/api/setup/linear": { teams: [] } };
     app("/settings?project=bare");
