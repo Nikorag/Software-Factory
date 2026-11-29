@@ -255,7 +255,7 @@ describe.skipIf(!sandboxAvailable())("iterating on a raised pull request", () =>
       requestChanges(h.ctx.handle.db, job(h).id, "Also add a docstring", "dashboard");
       await until(h, () => fb(h)[1]?.status === "done" && job(h).stage === "MERGING", 300);
       expect(impl(h).at(-1)!.prompt).toContain("feedback:2");
-      expect(impl(h).at(-1)!.prompt).not.toContain("feedback:1");
+      expect(impl(h).at(-1)!.prompt).not.toContain('"id": "feedback:1"'); // not among the findings (the earlier stop is still quoted as a past failure)
       expect(fb(h)[0]!.status).toBe("asked"); // still waiting: nothing re-asked
 
       h.github.humanComments("Use UTC", { id: "ic:900", parent: "rc:40", author: "sam", association: "COLLABORATOR" });
@@ -306,7 +306,7 @@ describe.skipIf(!sandboxAvailable())("iterating on a raised pull request", () =>
       requestChanges(h.ctx.handle.db, job(h).id, "Make it consistent with src/todos.js", "dashboard");
       await until(h, () => fb(h)[1]?.status === "done" && job(h).stage === "MERGING", 300);
       expect(fb(h)[1]!.status).toBe("done");
-      expect(impl(h).at(-1)!.prompt).not.toContain("feedback:1");
+      expect(impl(h).at(-1)!.prompt).not.toContain('"id": "feedback:1"'); // not among the findings (the earlier stop is still quoted as a past failure)
     }, 120_000);
 
     it("a review comment the implementer never handled is not reported as done: no 'Done' reply, and the row is closed as not applied", async () => {
