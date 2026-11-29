@@ -10,9 +10,16 @@ export class FakeBitbucket {
   repos = new Map<string, Json>([["acme/widgets", { full_name: "acme/widgets", is_private: true, mainbranch: { name: "main" } }]]);
   prs: Json[] = [];
   statuses = new Map<number, Json[]>();
-  comments: { pr: number; raw: string }[] = [];
   /** commits per PR number, newest first, in Bitbucket's shape: { hash, author: { raw: "Name <email>" } } */
   commits = new Map<number, Json[]>();
+  comments: { pr: number; raw: string; parent?: number }[] = [];
+  /** Comments people have written (GET), as Bitbucket's JSON. */
+  commentList: { pr: number; json: Json }[] = [];
+  commentPageSize = 100;
+  /** uuid -> "read" | "write" | "admin": what the workspace permissions API reports. permissionStatus != 200 = the credential cannot read it. */
+  permissions = new Map<string, string>();
+  permissionStatus = 200;
+  permissionCalls: string[] = [];
   restrictions: Json[] = [];
   pipelines: Json[] = [];
   calls: { method: string; path: string; body?: Json; auth?: string }[] = [];
@@ -41,6 +48,14 @@ export class FakeBitbucket {
     const body = req.method === "GET" ? {} : await this.body(req);
     this.calls.push({ method: req.method!, path: u.pathname + u.search, body: Object.keys(body).length ? body : undefined, auth: req.headers.authorization });
     if (req.headers.authorization !== this.expect) return send(401, { error: { message: "Token is invalid, expired, or not supported for this endpoint." } });
+    const perm = /^\/2\.0\/workspaces\/([^/]+)\/permissions\/repositories\/([^/]+)$/.exec(u.pathname);
+    if (perm) {
+      this.permissionCalls.push(u.searchParams.get("q") ?? "");
+      if (this.permissionStatus !== 200) return send(this.permissionStatus, { error: { message: "forbidden" } });
+      const uuid = /user\.uuid="([^"]+)"/.exec(u.searchParams.get("q") ?? "")?.[1] ?? "";
+      const level = this.permissions.get(uuid);
+      return send(200, { values: level ? [{ permission: level, user: { uuid } }] : [] });
+    }
     const m = /^\/2\.0\/repositories\/([^/]+\/[^/]+)(\/.*)?$/.exec(u.pathname);
     if (!m) return send(404, { error: { message: "not found" } });
     const repo = m[1]!, rest = m[2] ?? "";
@@ -64,7 +79,13 @@ export class FakeBitbucket {
       const next = page * 2 < all.length ? `${this.url}${u.pathname.replace(/^\/2\.0/, "")}?pagelen=100&page=${page + 1}` : undefined;
       return send(200, { values: all.slice((page - 1) * 2, page * 2), ...(next ? { next } : {}) });
     }
-    if ((r = /^\/pullrequests\/(\d+)\/comments$/.exec(rest))) { this.comments.push({ pr: Number(r[1]), raw: body.content?.raw }); return send(201, {}); }
+    if ((r = /^\/pullrequests\/(\d+)\/comments$/.exec(rest)) && req.method === "GET") {
+      const all = this.commentList.filter((c) => c.pr === Number(r![1])).map((c) => c.json);
+      const page = Number(u.searchParams.get("page") ?? 1), size = this.commentPageSize;
+      const values = all.slice((page - 1) * size, page * size);
+      return send(200, { values, ...(page * size < all.length ? { next: `${this.url}/repositories/${repo}/pullrequests/${r[1]}/comments?page=${page + 1}` } : {}) });
+    }
+    if ((r = /^\/pullrequests\/(\d+)\/comments$/.exec(rest))) { this.comments.push({ pr: Number(r[1]), raw: body.content?.raw, ...(body.parent ? { parent: body.parent.id } : {}) }); return send(201, {}); }
     if (rest.startsWith("/branch-restrictions")) return this.restrictionStatus === 200 ? send(200, { values: this.restrictions }) : send(this.restrictionStatus, { error: { message: "forbidden" } });
     if (rest.startsWith("/pipelines") && !/\/steps/.test(rest)) return send(200, { values: this.pipelines });
     if ((r = /^\/pipelines\/([^/]+)\/steps$/.exec(rest))) return send(200, { values: [{ uuid: "{step-1}", state: { result: { name: "FAILED" } } }] });

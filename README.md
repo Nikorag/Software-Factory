@@ -14,7 +14,7 @@
   <a href="https://github.com/Nikorag/Software-Factory/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/Nikorag/Software-Factory/ci.yml?branch=main&label=CI" /></a>
   <a href="https://github.com/Nikorag/Software-Factory/actions/workflows/security.yml"><img alt="Security scan: Syft + Grype" src="https://img.shields.io/github/actions/workflow/status/Nikorag/Software-Factory/security.yml?branch=main&label=Syft%20%2B%20Grype" /></a>
   <a href="LICENSE"><img alt="License: ISC" src="https://img.shields.io/badge/license-ISC-blue" /></a>
-  <img alt="Platform: macOS" src="https://img.shields.io/badge/platform-macOS-lightgrey" />
+  <img alt="Platform: macOS and Linux" src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey" />
   <img alt="Node 22+" src="https://img.shields.io/badge/node-%E2%89%A522-339933" />
   <img alt="TypeScript" src="https://img.shields.io/badge/TypeScript-strict-3178c6" />
 </p>
@@ -27,7 +27,7 @@ You label a ticket in your tracker (Linear, Jira or GitHub Issues) or start it f
 
 1. **Understands the ticket.** Claude reads the ticket and the code and asks you, in the tracker, only if what you want is genuinely unclear.
 2. **Writes the implementer's prompt.** Claude Haiku inspects the repository and turns the ticket into one concise, implementation-ready prompt with acceptance criteria (the default `haiku_prompt` mode). Profiles that want the full [GitHub Spec Kit](https://github.com/github/spec-kit) flow (spec, plan, tasks, independent spec review) choose `workflow.planning_mode: speckit`.
-3. **Implements it** in an isolated git worktree. Project commands (build, lint, typecheck, test) run inside a macOS sandbox that has no external network and can write only to the worktree. Dependency install is the exception: it gets network access. A project can also opt in to localhost-only TCP for tests that start a local server.
+3. **Implements it** in an isolated git worktree. Project commands (build, lint, typecheck, test) run inside a sandbox (macOS `sandbox-exec`, Linux bubblewrap) that has no external network and can write only to the worktree. Dependency install is the exception: it gets network access. On macOS a project can opt in to localhost-only TCP for tests that start a local server; on Linux commands always have a private loopback of their own, with no opt-in.
 4. **Reviews its own work twice** (a cheap independent model, then Claude), with a fix loop that is capped, then re-runs every check from scratch.
 5. **Opens a pull request** with an evidence report, watches CI, resolves merge conflicts with the target branch itself, and tells the tracker what happened.
 6. **Waits for you to merge.** It has no merge capability at all. This is enforced in code and covered by a test.
@@ -64,7 +64,7 @@ The dashboard, showing a demo factory (made-up tickets, simulated stages).
 
 ## Requirements
 
-- **macOS.** Project commands run inside `sandbox-exec`; the factory refuses to run them unconfined. Linux and Windows are not supported yet.
+- **macOS or Linux.** Project commands run inside `sandbox-exec` (macOS) or bubblewrap (Linux: install the `bubblewrap` package; it must be able to create user namespaces); the factory refuses to run them unconfined. Windows is not supported.
 - [Claude Code](https://docs.claude.com/claude-code), signed in with your Claude subscription (no API key).
 - [GitHub CLI](https://cli.github.com) (`gh`), signed in, for GitHub projects and GitHub Issues. Several accounts are fine. Bitbucket Cloud projects use a token instead and do not need it for code.
 - git and Node.js 22 or newer.
@@ -157,7 +157,7 @@ Everything else: `software-factory --help`.
 The factory runs AI-written code, so it is built to be boringly cautious. In short (details in [SECURITY.md](SECURITY.md)):
 
 - **It can only raise pull requests.** The GitHub client has no merge method, asserted by a test. It only pushes `factory/*` branches and never forces.
-- **Project code is sandboxed.** Install, build, test and lint run under macOS `sandbox-exec`: no external network (dependency install is the exception, and a project can opt in to localhost-only TCP), writes confined to the worktree, no access to your credentials.
+- **Project code is sandboxed.** Install, build, test and lint run under macOS `sandbox-exec` or Linux bubblewrap: no external network (dependency install is the exception, and on macOS a project can opt in to localhost-only TCP; on Linux commands have a private loopback with no opt-in), writes confined to the worktree, no access to your credentials.
 - **Agents are fenced in.** Each role gets only the tools it needs, scoped to its worktree. Secrets never reach them, and the factory re-checks every diff afterwards for protected files (`.git`, `.env`, keys, CI workflows, agent instructions) and for secrets anywhere in branch history.
 - **Everything is durable.** State is in SQLite; stages are idempotent. Stop it or crash it at any point and it resumes safely.
 - **The dashboard is local.** It binds to `127.0.0.1` only, checks Host and Origin, serves a strict content-security policy, and renders all ticket and agent text as inert text. See [ADR 0007](docs/adr/0007-tokenless-dashboard.md) for the one trade-off: other processes on your machine can use it, so run it on a machine you alone use.

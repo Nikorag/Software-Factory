@@ -34,6 +34,9 @@ export const RULES: readonly Rule[] = [
   ...allow("POST", "/api/jobs/:id/answer", "/api/jobs/:id/feedback", "/api/jobs/:id/permissions/:rid", "/api/jobs/:id/gate/confirm", "/api/jobs/:id/gate/return", "/api/jobs/:id/archive", "/api/jobs/:id/unarchive", "/api/jobs/:id/cancel", "/api/jobs/:id/retry", "/api/board/start"),
   ...allow("DELETE", "/api/jobs/:id"),
 
+  // Notifications: failed write-backs and why. Dismissing only hides one (no retry, nothing else changes), so it is safe remotely.
+  ...allow("GET", "/api/notifications"), ...allow("POST", "/api/notifications/:id/dismiss", "/api/notifications/dismiss-all"),
+
   // The job chat: POST starts a read-only agent on this machine and returns at once; GET polls for the reply. (Asynchronous because a
   // tunnelled request must finish in seconds, and an answer can take minutes.) The agent can only read; it cannot change anything.
   ...allow("POST", "/api/jobs/:id/chat"), ...allow("GET", "/api/jobs/:id/chat/:cid"),

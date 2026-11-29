@@ -8,6 +8,7 @@ import { JobDetail } from "@/pages/JobDetail";
 import { Board } from "@/pages/Board";
 import { Jobs } from "@/pages/Jobs";
 import { Metrics } from "@/pages/Metrics";
+import { Notifications } from "@/pages/Notifications";
 import { Overview } from "@/pages/Overview";
 import { ProjectOverview } from "@/pages/ProjectOverview";
 import { Settings } from "@/pages/Settings";
@@ -27,6 +28,8 @@ createRoot(document.getElementById("root")!).render(
             <Route path="jobs/:id" element={<JobDetail />} />
             <Route path="projects" element={<Navigate to="/settings" replace />} />
             <Route path="metrics" element={<Metrics />} />
+            <Route path="notifications" element={<Notifications />} />
+
             <Route path="health" element={<HealthPage />} />
             <Route path="settings" element={<Settings />} />
             <Route path="setup" element={<Setup />} />

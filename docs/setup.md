@@ -4,8 +4,9 @@ The installer checks all of this for you and says how to fix anything missing (`
 
 | Need | Install |
 |---|---|
-| macOS | Project commands run inside `sandbox-exec`; there is no Linux or Windows support yet |
-| git | `xcode-select --install` |
+| macOS or Linux | Project commands run inside `sandbox-exec` (macOS) or bubblewrap (Linux); Windows is not supported |
+| bubblewrap (Linux only) | `sudo apt install bubblewrap` (Debian/Ubuntu), `sudo dnf install bubblewrap`, or `sudo pacman -S bubblewrap`. It must work: on Ubuntu 24.04 you may also need `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` |
+| git | `xcode-select --install` (macOS) or your package manager (Linux) |
 | Node.js 22+ | `brew install node` |
 | Claude Code, signed in | `curl -fsSL https://claude.ai/install.sh | bash`, then run `claude` and `/login` with your subscription (no API key) |
 | GitHub CLI, signed in | `brew install gh`, then `gh auth login` (once per GitHub account you want to use) |

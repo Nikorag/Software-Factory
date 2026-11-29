@@ -24,7 +24,7 @@ import { makeRepo, sh, tmp } from "./helpers/git-fixture.js";
 let bb: FakeBitbucket;
 beforeAll(async () => { bb = await new FakeBitbucket().start(); });
 afterAll(() => bb.stop());
-beforeEach(() => { bb.prs = []; bb.statuses.clear(); bb.commits.clear(); bb.comments = []; bb.restrictions = []; bb.pipelines = []; bb.calls = []; bb.restrictionStatus = 200; bb.expect = "Bearer good-token"; });
+beforeEach(() => { bb.commentList = []; bb.permissions.clear(); bb.permissionStatus = 200; bb.permissionCalls = []; bb.commentPageSize = 100; bb.prs = []; bb.statuses.clear(); bb.commits.clear(); bb.comments = []; bb.restrictions = []; bb.pipelines = []; bb.calls = []; bb.restrictionStatus = 200; bb.expect = "Bearer good-token"; });
 
 const ACCESS = { kind: "access-token" as const, token: "good-token" };
 const client = (c = ACCESS) => createBitbucketClient({ credential: c, apiBase: bb.url, sleep: async () => {} });
@@ -119,6 +119,72 @@ describe("Bitbucket pull requests (behind the factory's PR interface)", () => {
     expect((await client().protection("nobody/nothing", "main")).status).toBe("unknown");
   });
   it("has no merge operation at all", () => { expect(Object.keys(client()).some((k) => /merge/i.test(k))).toBe(false); });
+});
+
+describe("Bitbucket review comments", () => {
+  const user = (uuid: string, nickname: string) => ({ uuid, nickname, display_name: nickname });
+  const comment = (id: number, uuid: string, nickname: string, raw: string, o: Record<string, unknown> = {}) => ({ pr: 1, json: { id, content: { raw }, user: user(uuid, nickname), created_on: `2026-11-27T10:00:0${id}Z`, links: { html: { href: `https://bitbucket.org/acme/widgets/pull-requests/1/_/diff#comment-${id}` } }, ...o } });
+
+  it("lists general, inline and reply comments (every page), with path, line and parent, skipping deleted ones, oldest first", async () => {
+    bb.commentPageSize = 2;
+    bb.commentList = [
+      comment(1, "{u-1}", "sam", "general remark"),
+      comment(2, "{u-1}", "sam", "rename this", { inline: { path: "src/a.ts", from: null, to: 7 } }),
+      comment(3, "{u-2}", "kim", "and the old line", { inline: { path: "src/b.ts", from: 3, to: null } }),
+      comment(4, "{u-2}", "kim", "I agree", { parent: { id: 2 }, inline: { path: "src/a.ts", to: 7 } }),
+      comment(5, "{u-2}", "kim", "gone", { deleted: true }),
+    ];
+    const list = await client().prComments("acme/widgets", 1);
+    expect(list.map((c) => c.id)).toEqual(["ic:1", "rc:2", "rc:3", "ic:4"]);
+    expect(list.find((c) => c.id === "rc:2")).toMatchObject({ author: "sam", body: "rename this", path: "src/a.ts", line: 7, parent: null });
+    expect(list.find((c) => c.id === "rc:3")).toMatchObject({ path: "src/b.ts", line: 3 });
+    expect(list.find((c) => c.id === "ic:4")).toMatchObject({ parent: "rc:2", path: "src/a.ts" });
+    expect(list.find((c) => c.id === "ic:1")).toMatchObject({ path: null, line: null, parent: null });
+    expect(bb.calls.filter((c) => c.path.includes("/comments")).length).toBeGreaterThan(1); // followed `next`
+  });
+
+  it("a reply that carries no inline object still points at its thread's root (rc:), also for a reply to a reply", async () => {
+    bb.commentList = [
+      comment(1, "{u-1}", "sam", "rename this", { inline: { path: "src/a.ts", to: 7 } }),
+      comment(2, "{u-2}", "kim", "UTC", { parent: { id: 1 } }),
+      comment(3, "{u-1}", "sam", "thanks", { parent: { id: 2 } }),
+      comment(4, "{u-1}", "sam", "a general thread", {}),
+      comment(5, "{u-2}", "kim", "re: general", { parent: { id: 4 } }),
+    ];
+    const list = await client().prComments("acme/widgets", 1);
+    expect(list.find((c) => c.id === "ic:2")!.parent).toBe("rc:1");
+    expect(list.find((c) => c.id === "ic:3")!.parent).toBe("rc:1");
+    expect(list.find((c) => c.id === "ic:5")!.parent).toBe("ic:4");
+  });
+
+  it("trust: write and admin are collaborators; read or no access is not; an unreadable permissions API is UNDETERMINED (fail closed)", async () => {
+    bb.permissions.set("{u-1}", "write"); bb.permissions.set("{u-2}", "admin"); bb.permissions.set("{u-3}", "read");
+    bb.commentList = [comment(1, "{u-1}", "sam", "a"), comment(2, "{u-2}", "kim", "b"), comment(3, "{u-3}", "lee", "c"), comment(4, "{u-4}", "pat", "d"), comment(5, "{u-1}", "sam", "e")];
+    const by = (list: { author: string; association: string }[]) => Object.fromEntries(list.map((c) => [c.author, c.association]));
+    expect(by(await client().prComments("acme/widgets", 1))).toEqual({ sam: "COLLABORATOR", kim: "COLLABORATOR", lee: "NONE", pat: "NONE" });
+    expect(bb.permissionCalls).toHaveLength(4); // once per commenter, not per comment
+    expect(bb.permissionCalls[0]).toBe('user.uuid="{u-1}"');
+
+    bb.permissionStatus = 403;
+    const blind = await client().prComments("acme/widgets", 1);
+    expect(blind.map((c) => c.association)).toEqual(Array(5).fill("UNDETERMINED"));
+  });
+
+  it("the factory's own replies are not looked up", async () => {
+    bb.commentList = [comment(1, "{bot}", "factory", "Done <!-- software-factory -->")];
+    await client().prComments("acme/widgets", 1);
+    expect(bb.permissionCalls).toEqual([]);
+  });
+
+  it("replies on a thread with the comment as its parent, and has no resolve, dismiss, approve or merge", async () => {
+    const c = client();
+    await c.replyToThread("acme/widgets", 1, "rc:2", "Done in abc.");
+    expect(bb.comments).toEqual([{ pr: 1, raw: "Done in abc.", parent: 2 }]);
+    expect(bb.calls.at(-1)!.body).toEqual({ content: { raw: "Done in abc." }, parent: { id: 2 } });
+    await expect(c.replyToThread("acme/widgets", 1, "nonsense", "x")).rejects.toBeInstanceOf(GitHubError);
+    expect(Object.keys(c).filter((k) => /resolve|dismiss|approve|merge/i.test(k))).toEqual([]);
+    expect(bb.calls.every((x) => !/approve|decline|merge|resolve/i.test(x.path))).toBe(true);
+  });
 });
 
 describe("remotes and per-project hosts", () => {

@@ -29,7 +29,7 @@ describe("happy path", () => {
     await engine(simulatedHandlers()).tick();
     const j = getJob(h.db, job.id)!;
     expect(j).toMatchObject({ stage: "COMPLETED", status: "done", leaseOwner: null });
-    expect(history(job.id)).toEqual(STAGES.slice(0, -1).map((s) => `${s}:succeeded`).filter((x) => !x.startsWith("SPECIFICATION_REMEDIATION") && !x.startsWith("REMEDIATION") && !x.startsWith("CONFLICT_RESOLUTION")));
+    expect(history(job.id)).toEqual(STAGES.slice(0, -1).map((s) => `${s}:succeeded`).filter((x) => !x.startsWith("SPECIFICATION_REMEDIATION") && !x.startsWith("REMEDIATION") && !x.startsWith("CONFLICT_RESOLUTION") && !x.startsWith("REVIEW_FEEDBACK")));
   });
   it("haiku_prompt mode goes from requirements straight to implementation: no Spec Kit stages run", async () => {
     const job = add();
@@ -396,6 +396,21 @@ describe("fix-cycle budgets are per phase (specification, code, CI)", () => {
       "CI_VALIDATION -> REMEDIATION (attempt 1 of 3, CI phase)", "CI_VALIDATION -> REMEDIATION (attempt 2 of 3, CI phase)", "CI_VALIDATION -> REMEDIATION (attempt 3 of 3, CI phase)",
     ]);
     expect(history(job.id).filter((x) => x === "REMEDIATION:succeeded")).toHaveLength(6);
+  });
+  it("cycles spent on a reviewer's comments stay counted when CI later fails: the cap is shared, so a CI fix does not reset it", async () => {
+    const job = add();
+    let ci = 0;
+    await engine({
+      ...simulatedHandlers(),
+      CI_VALIDATION: async () => (++ci === 3 ? { kind: "remediate", reason: "CI red" } : { kind: "remediate", to: "REVIEW_FEEDBACK", reason: "review comments" }),
+      REVIEW_FEEDBACK: async () => ({ kind: "remediate", reason: "review comment to address" }),
+    }).tick();
+    const j = getJob(h.db, job.id)!;
+    expect(j).toMatchObject({ stage: "NEEDS_ATTENTION", remediationAttempts: 3 });
+    expect(j.lastError).toMatch(/exhausted \(3\) in the CI phase: review comment to address/);
+    expect(decisionsOf(job.id, "remediation").map((d) => d.decision)).toEqual([
+      "REVIEW_FEEDBACK -> REMEDIATION (attempt 1 of 3, code phase)", "REVIEW_FEEDBACK -> REMEDIATION (attempt 2 of 3, code phase)", "CI_VALIDATION -> REMEDIATION (attempt 3 of 3, CI phase)",
+    ]);
   });
   it("review findings while fixing CI spend the CI budget (no endless reset)", async () => {
     const job = add();

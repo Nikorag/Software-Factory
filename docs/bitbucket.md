@@ -34,6 +34,7 @@ Access tokens expire (at most a year after creation) and API tokens can be given
 - **Merge readiness:** Bitbucket's API has no single "mergeable" flag, so the factory reports it as unknown and does not block on it (conflicts show in Bitbucket's own PR page). Review state comes from the reviewers' approvals and requested changes.
 - **Branch protection** is read from branch restrictions (push, force-push, delete, merge restrictions, required builds and approvals) and used for the same "full autonomy needs a protected branch" rule.
 - **CI file detection** looks for `bitbucket-pipelines.yml`.
+- **Review comments** work as on GitHub (see `REVIEW_FEEDBACK` in [workflows](workflows.md)): inline comments (with `inline.path`/`inline.to`; replies carry a `parent`) and `/software-factory` comments are read from the PR. Bitbucket comments have no `author_association`, so the factory asks the workspace permissions API (`/workspaces/{workspace}/permissions/repositories/{repo}?q=user.uuid="…"`) whether the commenter has **write or admin** access to the repository. That endpoint needs a credential with repository admin rights. **If it cannot be read, or the answer is unclear, the comment is not acted on** (fail closed): it is recorded as ignored and the factory replies asking a maintainer to repeat the request. Replies are posted as Bitbucket comments with the original comment as `parent`; the factory never approves, declines, merges or resolves anything.
 
 ## Status
 

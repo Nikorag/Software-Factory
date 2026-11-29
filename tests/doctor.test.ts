@@ -1,8 +1,24 @@
 import { describe, expect, it } from "vitest";
 import { fixtureConfig } from "./helpers/config.js";
-import { checkLocalModels, checkLocalRoutes, reviewerIndependence } from "../src/doctor/checks.js";
+import { checkLocalModels, checkLocalRoutes, checkSandbox, reviewerIndependence } from "../src/doctor/checks.js";
 
 const respond = (status: number, body: unknown) => (async () => new Response(JSON.stringify(body), { status })) as unknown as typeof fetch;
+
+describe("checkSandbox (injected backend, so it runs on any host)", () => {
+  const be = (name: string, ok: boolean) => ({ name, hint: `fix ${name}`, available: () => ok });
+  it("is ok when the platform's sandbox works (macOS sandbox-exec, Linux bubblewrap)", () => {
+    expect(checkSandbox(be("sandbox-exec", true))).toMatchObject({ name: "sandbox", status: "ok" });
+    expect(checkSandbox(be("bubblewrap", true))).toMatchObject({ name: "sandbox", status: "ok", detail: expect.stringContaining("bubblewrap") });
+  });
+  it("fails with the fix text when bwrap is missing or cannot create its namespaces (the probe returned false)", () => {
+    const r = checkSandbox(be("bubblewrap", false));
+    expect(r).toMatchObject({ name: "sandbox", status: "fail" });
+    expect(r.detail).toContain("fix bubblewrap");
+  });
+  it("fails where there is no backend at all (Windows)", () => {
+    expect(checkSandbox(null)).toMatchObject({ status: "fail" });
+  });
+});
 
 describe("checkLocalModels", () => {
   it("lists models the server reports", async () => {
