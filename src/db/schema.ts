@@ -114,7 +114,7 @@ export const prFeedback = sqliteTable(
   {
     id: integer("id").primaryKey({ autoIncrement: true }),
     jobId: text("job_id").notNull().references(() => jobs.id),
-    source: text("source", { enum: ["dashboard", "github"] }).notNull(),
+    source: text("source", { enum: ["dashboard", "github", "review"] }).notNull(), // review: a trusted reviewer's inline comment or review summary (REVIEW_FEEDBACK); github: a /software-factory command
     externalId: text("external_id"),
     author: text("author").notNull(),
     body: text("body").notNull(),
@@ -122,7 +122,7 @@ export const prFeedback = sqliteTable(
     line: integer("line"),
     url: text("url"),
     // pending: waiting to be picked up; applying: sent to remediation; done: pushed (note = what happened); ignored: not acted on (note = why)
-    status: text("status", { enum: ["pending", "applying", "done", "ignored"] }).notNull().default("pending"),
+    status: text("status", { enum: ["pending", "applying", "done", "ignored", "asked"] }).notNull().default("pending"),
     note: text("note"),
     createdAt: ts("created_at").notNull().default(now),
     updatedAt: ts("updated_at").notNull().default(now),
@@ -206,6 +206,8 @@ export const linearOutbox = sqliteTable(
     nextAttemptAt: ts("next_attempt_at"),
     createdAt: ts("created_at").notNull().default(now),
     doneAt: ts("done_at"),
+    // Set when the user clears a failed write-back on the Notifications screen. Display-only: flushOutbox never reads it.
+    dismissedAt: ts("dismissed_at"),
   },
   (t) => [uniqueIndex("linear_outbox_idem").on(t.idempotencyKey), index("linear_outbox_status_idx").on(t.status)],
 );

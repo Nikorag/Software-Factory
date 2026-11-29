@@ -1,4 +1,4 @@
-import { GitHubError, type Bucket, type CheckInfo, type GitHubClient, type PrInfo } from "../github/client.js";
+import { FACTORY_MARK, GitHubError, type Bucket, type CheckInfo, type GitHubClient, type PrComment, type PrCommit, type PrInfo } from "../github/client.js";
 import type { Protection } from "../repo/inspect.js";
 import { authHeader, BB_API, type BbCredential } from "./auth.js";
 
@@ -28,6 +28,18 @@ const asPr = (j: Raw): PrInfo => {
     mergedAt: j.state === "MERGED" ? String(j.updated_on ?? "") || null : null,
     // Bitbucket's pull request has no mergeable flag: conflicts show in its UI. UNKNOWN never blocks (only CONFLICTING does).
     mergeable: "UNKNOWN", mergeStateStatus: "UNKNOWN", reviewDecision: decision,
+  };
+};
+
+/** An inline comment that starts a thread is `rc:`; a reply and a general comment are `ic:`. `association` is filled in by the client. */
+const asComment = (c: Raw): PrComment => {
+  const inline = c.inline as Raw | undefined;
+  const parent = c.parent?.id != null ? `${inline ? "rc" : "ic"}:${c.parent.id}` : null;
+  const line = inline ? (typeof inline.to === "number" ? inline.to : typeof inline.from === "number" ? inline.from : null) : null;
+  return {
+    id: `${inline && !parent ? "rc" : "ic"}:${c.id}`, author: String(c.user?.nickname ?? c.user?.display_name ?? ""), association: "UNDETERMINED",
+    body: String(c.content?.raw ?? ""), url: String(c.links?.html?.href ?? ""), path: inline?.path ? String(inline.path) : null, line,
+    createdAt: String(c.created_on ?? ""), parent,
   };
 };
 
@@ -105,9 +117,70 @@ export function createBitbucketClient(o: BitbucketClientOptions): BitbucketClien
       } catch { return ""; }
     },
     async commentOnPr(repo, number, body) { await must(`${prs(repo)}/${number}/comments`, { method: "POST", body: { content: { raw: body } } }); },
-    // Not yet: Bitbucket comments carry no equivalent of GitHub's author_association, so the factory cannot tell whether a commenter
-    // may instruct it. Bitbucket projects take change requests from the job page only.
-    async prComments() { return []; },
+    /**
+     * Bitbucket comments carry no equivalent of GitHub's author_association, so each commenter's access to the repository is looked up
+     * (workspace permissions API, `q=user.uuid`): write or admin = "COLLABORATOR". When the credential cannot read that (it needs repository
+     * admin) or the answer is unclear, the association is "UNDETERMINED" and delivery does not act (it fails closed).
+     */
+    async prComments(repo, number) {
+      const [workspace, slug] = repo.split("/");
+      const out: PrComment[] = [];
+      const uuidOf = new Map<string, string>();
+      let path: string | undefined = `${prs(repo)}/${number}/comments?pagelen=100`;
+      for (let page = 0; path && page < 20; page++) {
+        const j: Raw = await must(path);
+        for (const c of (j.values ?? []) as Raw[]) if (!c.deleted) { const pc = asComment(c); out.push(pc); uuidOf.set(pc.id, String(c.user?.uuid ?? "")); }
+        const next = typeof j.next === "string" ? j.next : "";
+        path = next.startsWith(base) ? next.slice(base.length) : undefined;
+      }
+      // A reply may carry no `inline` of its own: name its parent (and walk up a reply to a reply) by what the parent actually is, so an
+      // answer on an inline thread always points at the thread's root (`rc:`).
+      const byNum = new Map(out.map((c) => [c.id.slice(3), c]));
+      for (const c of out) {
+        let p = c.parent ? byNum.get(c.parent.slice(3)) : undefined;
+        for (let i = 0; p?.parent && byNum.has(p.parent.slice(3)) && i < 20; i++) p = byNum.get(p.parent.slice(3));
+        if (p) c.parent = p.id;
+      }
+      const access = new Map<string, Promise<string>>();
+      const associationOf = (uuid: string): Promise<string> => {
+        if (!uuid) return Promise.resolve("UNDETERMINED");
+        let a = access.get(uuid);
+        if (!a) {
+          a = (async () => {
+            try {
+              const r = await call(`/workspaces/${encodeURIComponent(workspace ?? "")}/permissions/repositories/${encodeURIComponent(slug ?? "")}?q=${encodeURIComponent(`user.uuid="${uuid}"`)}`);
+              if (r.status !== 200 || !Array.isArray(r.json.values)) return "UNDETERMINED";
+              const mine = (r.json.values as Raw[]).filter((v) => v.user?.uuid === uuid);
+              return mine.some((v) => v.permission === "write" || v.permission === "admin") ? "COLLABORATOR" : "NONE";
+            } catch { return "UNDETERMINED"; }
+          })();
+          access.set(uuid, a);
+        }
+        return a;
+      };
+      for (const c of out) if (!c.body.includes(FACTORY_MARK)) c.association = await associationOf(uuidOf.get(c.id) ?? "");
+      return out.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    },
+    async replyToThread(repo, number, commentId, body) {
+      const id = Number(/^\w+:(\d+)$/.exec(commentId)?.[1]);
+      if (!id) throw new GitHubError(`cannot reply to ${commentId}: not a Bitbucket comment id`, false);
+      await must(`${prs(repo)}/${number}/comments`, { method: "POST", body: { content: { raw: body }, parent: { id } } });
+    },
+    async listPrCommits(repo, number) {
+      // Bitbucket gives the commit author as a raw "Name <email>" string.
+      const out: PrCommit[] = [];
+      let next: string | undefined = `${prs(repo)}/${number}/commits?pagelen=100`;
+      for (let page = 0; next && page < 50; page++) {
+        const j: Raw = await must(next);
+        for (const c of (j.values ?? []) as Raw[]) {
+          const raw = String(c.author?.raw ?? "");
+          const m = /^(.*?)\s*<([^>]*)>\s*$/.exec(raw);
+          out.push({ sha: String(c.hash ?? ""), name: m ? m[1]! : raw, email: m ? m[2]! : "" });
+        }
+        next = typeof j.next === "string" && j.next.startsWith(base) ? j.next.slice(base.length) : undefined;
+      }
+      return out.reverse(); // Bitbucket lists newest first
+    },
     async repository(repo) { const j = await must(`/repositories/${repo}`); return { name: String(j.full_name ?? repo), isPrivate: Boolean(j.is_private), mainBranch: j.mainbranch?.name ?? null }; },
     async protection(repo, branch): Promise<Protection> {
       const r = await call(`/repositories/${repo}`);

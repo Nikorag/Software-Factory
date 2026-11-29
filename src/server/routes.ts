@@ -16,6 +16,7 @@ import { confirmGate, returnGate } from "../core/gates.js";
 import { WorktreeError } from "../repo/worktrees.js";
 import type { Scheduler } from "../service/scheduler.js";
 import { cachedSystemInfo, counts, type HealthChecker } from "../service/metrics.js";
+import { modelConfigs, outcomeReport, outcomesCsv, parseOutcomeFilters } from "../service/outcomes.js";
 import { readConversation } from "../agents/transcript.js";
 import { exhaustedLimit, readLimits, usageFile, windowIsCurrent } from "../agents/usage.js";
 import { registerSettingsRoutes } from "./settings-routes.js";
@@ -32,6 +33,7 @@ import { registerJiraRoutes } from "./jira-routes.js";
 import { registerProfileRoutes } from "./profile-routes.js";
 import { registerChatRoutes, type ChatRun } from "./chat.js";
 import { injectedLessons, registerLessonsRoutes } from "./lessons-routes.js";
+import { registerNotificationsRoutes } from "./notifications-routes.js";
 
 export interface ApiDeps {
   db: FactoryDb;
@@ -129,6 +131,19 @@ export function registerApiRoutes(app: FastifyInstance, d: ApiDeps, requireToken
       estimatedListCostUsd: { last24h: Math.round(day * 100) / 100, last7d: Math.round(week * 100) / 100 },
     };
   };
+
+  /** Outcome metrics (merge rate, time-to-PR, fix cycles, human edits, failure reasons) by project and model config. Filters: project, modelConfig, from, to (on job creation). */
+  type OutcomeQuery = { project?: string; modelConfig?: string; from?: string; to?: string };
+  app.get<{ Querystring: OutcomeQuery }>("/api/metrics", async (req, reply) => {
+    const f = parseOutcomeFilters(req.query);
+    if (!f.ok) return reply.code(400).send({ error: f.error });
+    return { ...outcomeReport(db, f.filters), projects: db.select({ id: projects.id }).from(projects).all().map((p) => p.id).sort(), modelConfigs: modelConfigs(db) };
+  });
+  app.get<{ Querystring: OutcomeQuery }>("/api/metrics.csv", async (req, reply) => {
+    const f = parseOutcomeFilters(req.query);
+    if (!f.ok) return reply.code(400).send({ error: f.error });
+    return reply.header("Content-Type", "text/csv; charset=utf-8").header("Content-Disposition", `attachment; filename="factory-metrics-${new Date().toISOString().slice(0, 10)}.csv"`).send(outcomesCsv(outcomeReport(db, f.filters)));
+  });
 
   app.get("/api/overview", async () => {
     const all = db.select().from(jobs).where(isNull(jobs.archivedAt)).orderBy(desc(jobs.updatedAt)).limit(300).all();
@@ -350,6 +365,7 @@ export function registerApiRoutes(app: FastifyInstance, d: ApiDeps, requireToken
   if (d.profiles) registerProfileRoutes(app, d.profiles, requireToken);
   registerChatRoutes(app, { db, dataDir: d.dataDir, chat: d.chat }, requireToken);
   registerLessonsRoutes(app, { db }, requireToken);
+  registerNotificationsRoutes(app, { db }, requireToken);
   if (d.settings && d.config) registerSettingsRoutes(app, { ...d.settings, db, config: d.config }, requireToken);
   if (d.plugins && d.config) registerPluginRoutes(app, { config: d.config, registry: d.plugins }, requireToken);
 }

@@ -13,7 +13,7 @@ One Node.js process (`factory serve`) owns orchestration. Claude Code, `git`, `g
                                   │
    agents: router/runner ─▶ provider plugin (src/plugins; contract + registry; ADR 0018) ─▶ backend
            built in: claude-code (ClaudeCodeAgent, per-role permission profiles) · openai · openai-compatible (LocalModelClient)
-   project code: sandbox-exec (no network, worktree-only writes, no credential reads) via factory-exec
+   project code: a sandbox backend per platform (macOS sandbox-exec, Linux bubblewrap; ADR 0019) (no network, worktree-only writes, no credential reads) via factory-exec
                  (by default the restricted implementer runs nothing else; a project may opt in to general Bash with
                  agentBashAny, which keeps the always-deny list but is not sandboxed: ADR 0017)
    git: isolated worktrees, one agent per worktree, guarded push (factory/* only, never forced)

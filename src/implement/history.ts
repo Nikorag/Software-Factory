@@ -19,7 +19,7 @@ export interface CycleFinding extends Finding { outcome: Outcome; reason?: strin
 export interface Cycle { n: number; stage: string; head?: string; headAfter?: string; findings: CycleFinding[]; /** The stage execution that raised the findings (lessons cite it as their source). */ executionId?: number }
 
 /** Stages whose `remediate` output feeds the implementer's REMEDIATION stage. */
-export const REVIEW_STAGES = ["AUTOMATED_TESTING", "LOCAL_MODEL_REVIEW", "CLAUDE_REVIEW", "FINAL_VALIDATION", "CI_VALIDATION"];
+export const REVIEW_STAGES = ["AUTOMATED_TESTING", "LOCAL_MODEL_REVIEW", "CLAUDE_REVIEW", "FINAL_VALIDATION", "CI_VALIDATION", "REVIEW_FEEDBACK"];
 const BLOCKING = new Set(["blocker", "major", "critical", "high"]);
 const blocking = (f: Finding) => BLOCKING.has(f.severity);
 

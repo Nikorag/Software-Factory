@@ -18,6 +18,9 @@ import type { LinearClient } from "../linear/client.js";
 import { trackerSet, type TrackerSet } from "../tracker/index.js";
 import { createIntakeHandlers } from "../linear/handlers.js";
 import { createLinearReporter } from "../linear/reporter.js";
+import { composeObservers, createNotifier, observeStage, type NotifierDeps } from "../notify/notifier.js";
+import { smtpSend } from "../notify/smtp.js";
+import { notifySecret } from "../notify/secrets.js";
 import { createLogger } from "../logging/logger.js";
 import { distillJob } from "../lessons/distill.js";
 import { retireExpiredLessons } from "../lessons/store.js";
@@ -52,7 +55,7 @@ export interface Context {
 export const protectedPathsOf = (config: LoadedConfig): string[] => effectiveProtectedPaths(config.factory.protectedPaths);
 
 /** Wires every real component together. Tests substitute `agents`, `linear` and `db`; nothing here is a mock. */
-export function createContext(config: LoadedConfig, opts: { db?: DbHandle; logger?: Logger; linear?: LinearClient; claudeBin?: string; agents?: ConstructorParameters<typeof ModelRouter>[1]; plugins?: ProviderPlugin<unknown>[]; runCommand?: ImplDeps["runCommand"]; github?: GitHubClient; hosts?: Hosts; delivery?: DeliveryDeps["timing"]; deliveryNow?: DeliveryDeps["now"]; push?: DeliveryDeps["push"]; pushEvidence?: DeliveryDeps["pushEvidence"]; captureVisual?: ImplDeps["captureVisual"]; mcpStore?: SecretStore } = {}): Context {
+export function createContext(config: LoadedConfig, opts: { db?: DbHandle; logger?: Logger; linear?: LinearClient; claudeBin?: string; agents?: ConstructorParameters<typeof ModelRouter>[1]; plugins?: ProviderPlugin<unknown>[]; runCommand?: ImplDeps["runCommand"]; github?: GitHubClient; hosts?: Hosts; delivery?: DeliveryDeps["timing"]; deliveryNow?: DeliveryDeps["now"]; push?: DeliveryDeps["push"]; pushEvidence?: DeliveryDeps["pushEvidence"]; captureVisual?: ImplDeps["captureVisual"]; mcpStore?: SecretStore; /** Test seam: the notification transports and secret lookup. */ notify?: Partial<Pick<NotifierDeps, "fetch" | "mailer" | "secret" | "sleep">> } = {}): Context {
   const dataDir = config.factory.dataDir;
   let mcpStoreCache: SecretStore | undefined;
   const logger = opts.logger ?? createLogger({ level: config.factory.logLevel, file: join(dataDir, "logs", "factory.log") });
@@ -89,8 +92,10 @@ export function createContext(config: LoadedConfig, opts: { db?: DbHandle; logge
   const planningMode = () => planningModeOf(config);
   // REQUIREMENTS_ANALYSIS is the one stage both planning modes share: in haiku_prompt mode the Spec Kit stages after it are skipped by the workflow.
   const speckit = createSpecKitHandlers(stageDeps);
-  const prompt = createPromptHandlers(stageDeps);
+  const prompt = createPromptHandlers({ ...stageDeps, sizeCheck: (id) => config.projects.projects.find((p) => p.id === id)?.overrides?.sizeCheck ?? config.factory.workflow.size_check });
   const specHandlers: HandlerRegistry = { ...speckit, REQUIREMENTS_ANALYSIS: (ctx) => (planningMode() === "speckit" ? speckit.REQUIREMENTS_ANALYSIS : prompt.REQUIREMENTS_ANALYSIS)(ctx) };
+  // Slack / webhook / email. With no enabled channel (the default) this never sends anything.
+  const notifier = createNotifier({ config: () => config.factory.notifications, port: () => config.factory.server.port, secret: opts.notify?.secret ?? ((c) => notifySecret(c)), fetch: opts.notify?.fetch ?? ((u, i) => fetch(u, i)), mailer: opts.notify?.mailer ?? smtpSend, logger, sleep: opts.notify?.sleep });
   const handlers: HandlerRegistry = {
     ...createIntakeHandlers({ db: handle.db, linear, linearConfig: config.linear, linearNames: (id) => trackers.names(trackers.idOf(project(id))), project }),
     ...specHandlers,
@@ -102,8 +107,9 @@ export function createContext(config: LoadedConfig, opts: { db?: DbHandle; logge
     ...createDeliveryHandlers({
       db: handle.db, runner, router, worktrees, linear, project, fallback: config.models.independentReviewFallback, logger, dataDir,
       github: (p) => opts.github ?? hosts.pr(p), hosts, maxConflictResolutions: () => config.factory.workflow.max_conflict_resolutions, timing: opts.delivery, now: opts.deliveryNow, push: opts.push, pushEvidence: opts.pushEvidence,
+      onPrReady: (job, url) => void notifier.notify("pr_ready", job, { dedupe: url }),
     }),
   };
-  const engine = new Engine({ db: handle.db, logger, config, handlers, onCompleted: async (job) => { await distillJob(handle.db, job.id); retireExpiredLessons(handle.db, job.projectId); }, claudeLimits: () => readLimits(usageFile(dataDir)), observer: createLinearReporter(handle.db, { globalDryRun: () => config.factory.dryRun, planningMode }) });
+  const engine = new Engine({ db: handle.db, logger, config, handlers, onCompleted: async (job) => { await distillJob(handle.db, job.id); retireExpiredLessons(handle.db, job.projectId); }, claudeLimits: () => readLimits(usageFile(dataDir)), observer: composeObservers(createLinearReporter(handle.db, { globalDryRun: () => config.factory.dryRun, planningMode }), { onStage: (job, stage, detail) => observeStage(notifier, job, stage, detail?.reason) }) });
   return { config, handle, logger, router, registry, runner, worktrees, linear, trackers, project, handlers, engine, hosts };
 }

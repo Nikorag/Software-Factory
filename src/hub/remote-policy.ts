@@ -18,6 +18,7 @@ export const RULES: readonly Rule[] = [
   // ---- reads: overview, jobs, logs, board, settings, status ----
   ...allow("GET",
     "/api/overview", "/api/health", "/api/jobs", "/api/jobs/:id", "/api/jobs/:id/invocations/:iid/conversation", "/api/jobs/:id/invocations/:iid/log",
+    "/api/metrics", "/api/metrics.csv", // aggregates of job data; read-only
     "/api/projects", "/api/projects/:id/lessons", "/api/tasks/:id", "/api/board",
     "/api/settings/global", "/api/setup", "/api/setup/github", "/api/setup/linear", "/api/update",
     // Read-only views of integration state. They report names/flags (hasToken, secretSet, connected), never a secret value.
@@ -32,6 +33,9 @@ export const RULES: readonly Rule[] = [
   // ---- jobs and the board ----
   ...allow("POST", "/api/jobs/:id/answer", "/api/jobs/:id/feedback", "/api/jobs/:id/permissions/:rid", "/api/jobs/:id/gate/confirm", "/api/jobs/:id/gate/return", "/api/jobs/:id/archive", "/api/jobs/:id/unarchive", "/api/jobs/:id/cancel", "/api/jobs/:id/retry", "/api/board/start"),
   ...allow("DELETE", "/api/jobs/:id"),
+
+  // Notifications: failed write-backs and why. Dismissing only hides one (no retry, nothing else changes), so it is safe remotely.
+  ...allow("GET", "/api/notifications"), ...allow("POST", "/api/notifications/:id/dismiss", "/api/notifications/dismiss-all"),
 
   // The job chat: POST starts a read-only agent on this machine and returns at once; GET polls for the reply. (Asynchronous because a
   // tunnelled request must finish in seconds, and an answer can take minutes.) The agent can only read; it cannot change anything.

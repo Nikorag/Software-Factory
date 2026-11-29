@@ -8,7 +8,7 @@ import { decisions, jobs, stageExecutions } from "../db/schema.js";
 import { exhaustedLimit, type ClaudeLimits } from "../agents/usage.js";
 import { getControl } from "./control.js";
 import { effectiveStageTimeoutSeconds } from "../config/stage-budgets.js";
-import { fixCycleHistory, inCiPhase, lifetimeNote, type FixPhase } from "./fix-cycles.js";
+import { fixCycleHistory, hasReviewFeedbackCycle, inCiPhase, lifetimeNote, type FixPhase } from "./fix-cycles.js";
 import { claimNext, getJob, recoverExpired, renewLease, runningCount, type JobRow } from "./jobs.js";
 import { isMutating, nextStage, remediationTarget, statusForStage } from "./workflow.js";
 
@@ -286,7 +286,8 @@ export class Engine {
     if (stage === "SPECIFICATION_REVIEW" || stage === "SPECIFICATION_VALIDATION") return { phase: "specification", used: job.remediationAttempts };
     if (inCiPhase(this.o.db, job.id)) return { phase: "CI", used: job.remediationAttempts };
     // CI's first fix request opens a fresh budget: the review fixes before the PR must not use up the fixes CI needs.
-    if (stage === "CI_VALIDATION") return { phase: "CI", used: 0 };
+    // Except that cycles a reviewer's comments already spent stay counted: the cap is shared with review feedback.
+    if (stage === "CI_VALIDATION") return { phase: "CI", used: hasReviewFeedbackCycle(this.o.db, job.id) ? job.remediationAttempts : 0 };
     return { phase: "code", used: job.remediationAttempts };
   }
 
