@@ -126,7 +126,7 @@ async function runSide(side: VisualSide, worktree: string, o: CaptureOptions, d:
   const cacheDir = join(o.profileDir, "cache");
   if (useSandbox) mkdirSync(cacheDir, { recursive: true });
   const opts: SandboxOptions = { worktree, network: false, loopback: true, home: o.sandbox.home, readAllow: o.sandbox.readAllow, gitCommonDir, writeDirs: useSandbox ? [cacheDir, out] : undefined };
-  const prefix = useSandbox ? sandboxPrefix(opts, join(o.profileDir, `sandbox-visual-${side}.sb`)) : [];
+  const prefix = useSandbox ? sandboxPrefix(opts, o.profileDir, `visual-${side}`) : [];
   const files = captureFiles(o.config.routes);
   const env = agentEnv(process.env, {
     NO_COLOR: "1", FORCE_COLOR: "0",
