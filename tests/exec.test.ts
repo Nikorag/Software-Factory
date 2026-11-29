@@ -279,6 +279,12 @@ describe("linux bubblewrap argv (pure: runs on any host)", () => {
     const a = bwrapArgs({ worktree: join(home, "wt"), network: false, home, readAllow: [".local"] }, "/prof");
     expect(idx(a, "--tmpfs", join(home, ".local/share/keyrings"))).toBeGreaterThan(idx(a, "--ro-bind-try", join(home, ".local"), join(home, ".local")));
   });
+  it("blanks a credential dir again even when a WRITABLE entry contains it (install writeAllow .config)", () => {
+    const home = scratch();
+    mkdirSync(join(home, ".config", "gh"), { recursive: true });
+    const a = bwrapArgs({ worktree: join(home, "wt"), network: true, home, readAllow: [".nvm"], writeAllow: [".config"] }, "/prof");
+    expect(idx(a, "--tmpfs", join(home, ".config/gh"))).toBeGreaterThan(idx(a, "--bind", join(home, ".config"), join(home, ".config")));
+  });
   it("hides filesystem sockets under /run: all of it for checks, /run/user and the docker socket for installs", () => {
     const yes = () => true, no = () => false; // host paths are injected: the result must not depend on the machine running the test
     const chk = bwrapArgs({ ...base, network: false }, "/prof", yes);

@@ -95,7 +95,8 @@ const within = (p: string, dir: string) => p === dir || p.startsWith(`${dir}/`);
  * bwrap argv, read top to bottom (later mounts win): read-only root, private /dev /proc and temp dirs, $HOME replaced by an empty
  * tmpfs with only toolchain dirs, the shared .git and the worktree put back, then the writable cache dirs. Loopback: the new network
  * namespace has its own `lo` (bwrap brings it up), so with `network` off a command can talk to itself on 127.0.0.1 but never to
- * services on the host or anything external. That makes `loopback` implicit on Linux and stricter than macOS (ADR 0019).
+ * services on the host or anything external. So loopback is always available inside the sandbox on Linux (looser than the macOS
+ * default) and `loopback` has no effect; host loopback is never reachable for non-install commands (ADR 0019).
  */
 export function bwrapArgs(o: SandboxOptions, scratchDir: string, exists: (p: string) => boolean = existsSync): string[] {
   const home = real(o.home ?? homedir());
@@ -103,8 +104,9 @@ export function bwrapArgs(o: SandboxOptions, scratchDir: string, exists: (p: str
   const under = (rels: string[]) => rels.map((r) => join(home, r)).filter((p) => !LINUX_HIDDEN.some((h) => within(p, join(home, h))));
   const readOk = under(o.readAllow ?? DEFAULT_READ_ALLOW).map(real);
   // Only credential paths that exist: bwrap cannot create a missing mountpoint inside a read-only bind.
-  const hide = LINUX_HIDDEN.map((h) => join(home, h)).filter((h) => readOk.some((r) => within(h, r)) && exists(h));
   const writeOk = under(o.writeAllow ?? []).map(real);
+  // Blanked again AFTER all binds, whether a readable or a writable entry (e.g. writeAllow ".config") contains them.
+  const hide = LINUX_HIDDEN.map((h) => join(home, h)).filter((h) => [...readOk, ...writeOk].some((r) => within(h, r)) && exists(h));
   const bind = (flag: string, p: string) => [flag, p, p];
   return [
     "--die-with-parent", "--unshare-pid", "--unshare-ipc", "--unshare-uts",
@@ -117,10 +119,10 @@ export function bwrapArgs(o: SandboxOptions, scratchDir: string, exists: (p: str
     ...(o.network ? [...(exists("/run/user") ? ["--tmpfs", "/run/user"] : []), ...(exists("/run/docker.sock") ? ["--ro-bind", "/dev/null", "/run/docker.sock"] : [])] : exists("/run") ? ["--tmpfs", "/run"] : []),
     "--tmpfs", home,
     ...readOk.flatMap((p) => bind("--ro-bind-try", p)),
-    ...hide.flatMap((p) => ["--tmpfs", p]),
     ...(o.gitCommonDir ? bind("--ro-bind-try", real(o.gitCommonDir)) : []),
     ...bind("--ro-bind-try", real(scratchDir)), // the factory's own files: readable, never writable
     ...writeOk.flatMap((p) => bind("--bind", p)),
+    ...hide.flatMap((p) => ["--tmpfs", p]),
     ...(o.writeDirs ?? []).flatMap((d) => bind("--bind", real(d))),
     ...bind("--bind", wt),
     "--remount-ro", home, // last: the (empty) home itself takes no writes; the rw binds above are separate mounts and stay writable
