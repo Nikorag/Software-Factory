@@ -33,6 +33,7 @@ export interface Execution { id: number; stage: string; attempt: number; outcome
 export interface Decision { id: number; kind: string; decision: string; rationale: string | null; actor: string; at: number | null }
 export interface Invocation { id: number; stageExecutionId: number | null; agent: string; model: string | null; exitCode: number | null; durationMs: number | null; /** the run is over (exit code, signal, local-model failure or service restart): never "live" */ finished: boolean; usage: { denials?: number; /** ids of the project lessons this run was given */ lessons?: number[] } | null; hasLog: boolean; at: number | null }
 export type LessonKind = "command" | "convention" | "pitfall" | "reviewer-pref";
+export interface WriteBackNotification { id: number; jobId: string; jobKey: string; kind: string; attempts: number; lastError: string | null; failedAt: number; dismissedAt: number | null }
 export type LessonStatus = "proposed" | "active" | "retired";
 export interface Lesson { id: number; projectId: string; text: string; kind: LessonKind; status: LessonStatus; source: string; sourceJobId: string | null; hits: number; createdAt: number; lastUsedAt: number | null }
 export interface JobDetail {
