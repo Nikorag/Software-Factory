@@ -11,6 +11,19 @@ export interface Job {
   id: string; key: string; project: string; workflow: string; stage: string; status: string; heldFromStage: string | null;
   remediationAttempts: number; stageAttempts: number; autonomous: boolean; dryRun: boolean; prUrl: string | null;
   lastError: string | null; notBefore: number | null; createdAt: number | null; updatedAt: number | null; archivedAt?: number | null;
+  /** Set while the job waits on the subscription's plan limit: a pause, not a failure. */
+  pause?: { reason: "plan_limit"; resetsAt: number | null; window: string | null } | null;
+  /** Held because it exceeded its time or token limit (Continue resumes it). */
+  budgetHold?: boolean;
+}
+export interface Tokens { input: number; output: number; cacheCreation: number; cacheRead: number; total: number }
+export interface UsageTotals { runs: number; durationMs: number; tokens: Tokens; estimatedListCostUsd: number }
+export interface UsageGroup extends UsageTotals { key: string }
+export interface UsageReport { from: number; to: number; totals: UsageTotals; byJob: (UsageGroup & { project: string; jobKey: string })[]; byProject: UsageGroup[]; byModel: UsageGroup[] }
+export interface JobUsage {
+  totals: UsageTotals & { wallMs: number };
+  byStage: (UsageTotals & { stageExecutionId: number; stage: string; attempt: number; wallMs: number })[];
+  runs: { id: number; stageExecutionId: number | null; agent: string; model: string | null; durationMs: number | null; tokens: Tokens | null; estimatedListCostUsd: number; at: number }[];
 }
 export interface Health { name: string; status: string; detail: string; checkedAt: number }
 export interface SystemInfo {
@@ -38,6 +51,9 @@ export interface Lesson { id: number; projectId: string; text: string; kind: Les
 export interface JobDetail {
   /** The lessons any run of this job was given (named once; runs list their ids). */
   lessonsInjected?: { id: number; kind: LessonKind; text: string; status: LessonStatus }[];
+  /** Tokens, time and agent runs per stage and per run (absent from servers that predate it). */
+  usage?: JobUsage;
+  budget?: { limits: { maxJobSeconds?: number; maxJobTokens?: number }; used: { seconds: number; tokens: number } };
   job: Job; remediationCap?: number; stageOrder: string[]; executions: Execution[]; decisions: Decision[]; invocations: Invocation[];
   artifacts: { kind: string; path: string; bytes: number | null; at: number | null }[];
   /** The Haiku-written implementer prompt and its acceptance criteria (haiku_prompt mode). */

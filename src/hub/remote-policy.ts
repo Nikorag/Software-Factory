@@ -17,7 +17,7 @@ const LOCAL = "only makes sense on the machine running the factory";
 export const RULES: readonly Rule[] = [
   // ---- reads: overview, jobs, logs, board, settings, status ----
   ...allow("GET",
-    "/api/overview", "/api/health", "/api/jobs", "/api/jobs/:id", "/api/jobs/:id/invocations/:iid/conversation", "/api/jobs/:id/invocations/:iid/log",
+    "/api/overview", "/api/health", "/api/usage", "/api/jobs", "/api/jobs/:id", "/api/jobs/:id/invocations/:iid/conversation", "/api/jobs/:id/invocations/:iid/log",
     "/api/projects", "/api/projects/:id/lessons", "/api/tasks/:id", "/api/board",
     "/api/settings/global", "/api/setup", "/api/setup/github", "/api/setup/linear", "/api/update",
     // Read-only views of integration state. They report names/flags (hasToken, secretSet, connected), never a secret value.
@@ -30,7 +30,7 @@ export const RULES: readonly Rule[] = [
   block("POST", "/api/control/shutdown", LIFECYCLE),
 
   // ---- jobs and the board ----
-  ...allow("POST", "/api/jobs/:id/answer", "/api/jobs/:id/feedback", "/api/jobs/:id/permissions/:rid", "/api/jobs/:id/gate/confirm", "/api/jobs/:id/gate/return", "/api/jobs/:id/archive", "/api/jobs/:id/unarchive", "/api/jobs/:id/cancel", "/api/jobs/:id/retry", "/api/board/start"),
+  ...allow("POST", "/api/jobs/:id/answer", "/api/jobs/:id/feedback", "/api/jobs/:id/permissions/:rid", "/api/jobs/:id/gate/confirm", "/api/jobs/:id/gate/return", "/api/jobs/:id/archive", "/api/jobs/:id/unarchive", "/api/jobs/:id/cancel", "/api/jobs/:id/retry", "/api/jobs/:id/continue", "/api/board/start"),
   ...allow("DELETE", "/api/jobs/:id"),
 
   // The job chat: POST starts a read-only agent on this machine and returns at once; GET polls for the reply. (Asynchronous because a

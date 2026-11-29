@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { LessonsPanel } from "@/components/LessonsPanel";
+import { ProjectUsagePanel } from "@/components/UsagePanel";
 import { useOverview } from "@/pages/Overview";
 import { ConnectionBanner, useOffline } from "@/components/ConnectionBanner";
 import { usePoll } from "@/hooks/usePoll";
@@ -73,6 +74,11 @@ export function ProjectOverview() {
       <div className="grid grid-cols-[repeat(auto-fit,minmax(150px,1fr))] gap-3 max-md:grid-cols-3 max-md:gap-2">
         {stats.map((s) => <div key={s.label} className="rounded-xl border bg-card px-4 py-3.5 max-md:px-3 max-md:py-2.5"><div className="text-[26px] max-md:text-[22px] font-semibold leading-tight tracking-tight tabular-nums" style={{ color: s.c }}>{s.n}</div><div className="text-xs text-muted-foreground">{s.label}</div></div>)}
       </div>
+
+      <section aria-label="Usage" className={cn(card, "px-4 pb-3.5 pt-3.5")}>
+        <h2 className="pb-2 text-[13px] font-semibold">Usage</h2>
+        <ProjectUsagePanel projectId={projectId} />
+      </section>
 
       <section aria-label="Ongoing jobs" className={card}>
         <h2 className="px-4 pb-2.5 pt-3.5 text-[13px] font-semibold">Ongoing</h2>

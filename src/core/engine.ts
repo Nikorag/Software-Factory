@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { and, count, eq } from "drizzle-orm";
+import { and, count, desc, eq } from "drizzle-orm";
+import { budgetBaseline, budgetBreach, resolveLimits, usageSince, type JobLimits } from "../service/usage.js";
 import type { Logger } from "pino";
 import { gateReason, isGated } from "./gates.js";
 import type { GatePoint, StageName, LoadedConfig } from "../config/schema.js";
 import type { FactoryDb } from "../db/client.js";
-import { decisions, jobs, stageExecutions } from "../db/schema.js";
+import { agentInvocations, decisions, jobs, stageExecutions } from "../db/schema.js";
 import { exhaustedLimit, type ClaudeLimits } from "../agents/usage.js";
 import { getControl } from "./control.js";
 import { effectiveStageTimeoutSeconds } from "../config/stage-budgets.js";
@@ -94,6 +95,30 @@ export class Engine {
   remediationCap(job: Pick<JobRow, "projectId">): number {
     return this.o.config.projects?.projects.find((p) => p.id === job.projectId)?.overrides?.maxRemediationAttempts ?? this.o.config.factory.maxRemediationAttempts;
   }
+  /** The per-job time / token limits that apply to a job: its project's own, else the global ones. Unset = no limit. */
+  jobLimits(job: Pick<JobRow, "projectId">): JobLimits {
+    return resolveLimits(this.o.config.factory, this.o.config.projects?.projects.find((p) => p.id === job.projectId)?.overrides);
+  }
+
+  /** Holds the job (NEEDS_ATTENTION, `budget.exceeded`) when it has used more than its limit since it was created or last continued. True if held. */
+  private overBudget(job: JobRow): boolean {
+    const limits = this.jobLimits(job);
+    if (limits.maxJobSeconds === undefined && limits.maxJobTokens === undefined) return false;
+    const { db } = this.o;
+    const breach = budgetBreach(limits, usageSince(db, job.id, budgetBaseline(db, job), this.o.now()));
+    if (!breach) return false;
+    db.transaction(() => {
+      db.insert(decisions).values({ jobId: job.id, kind: "budget.exceeded", decision: `${breach.limit} limit ${breach.allowed}${breach.limit === "time" ? "s" : " tokens"}, reached ${breach.reached}${breach.limit === "time" ? "s" : " tokens"}`, rationale: breach.message, actor: "factory", createdAt: this.o.now() }).run();
+      this.hold(job, "NEEDS_ATTENTION", `${breach.message}. Continue to let it run on with a fresh allowance, or cancel it.`);
+    });
+    return true;
+  }
+
+  /** Records that work is paused on the subscription's plan limit (not a failure). `resetsAt` is epoch ms when known. */
+  private recordRatePause(jobId: string, why: string, resetsAt: number | null, window?: string): void {
+    this.o.db.insert(decisions).values({ jobId, kind: "rate_limit.pause", decision: `${why}${resetsAt ? `; resets at ${new Date(resetsAt).toISOString()}` : ""}`, rationale: JSON.stringify({ resetsAt, window: window ?? null }), actor: "factory", createdAt: this.o.now() }).run();
+  }
+
   /** Implementation passes for a job: its project's own setting, else the global one. */
   private implementationPasses(job: Pick<JobRow, "projectId">): number {
     return this.o.config.projects?.projects.find((p) => p.id === job.projectId)?.overrides?.maxImplementationPasses ?? this.o.config.factory.maxImplementationPasses;
@@ -119,7 +144,8 @@ export class Engine {
     const ctl = getControl(db);
     if (ctl.paused || ctl.emergencyStop) return 0;
     // Like pause: claim nothing while the Claude plan is out (queued jobs stay queued, running ones are untouched). Clears itself at the reset time.
-    if (exhaustedLimit(this.o.claudeLimits(), now.getTime())) return 0;
+    const exhausted = exhaustedLimit(this.o.claudeLimits(), now.getTime());
+    if (exhausted) return 0; // the job API reports queued jobs as paused on the plan limit while this holds (nothing is written here)
     this.resumePaused();
     let started = 0;
     while (this.inflight.size < this.o.config.factory.maxConcurrentJobs) {
@@ -173,6 +199,7 @@ export class Engine {
       const ctl = getControl(db);
       if (ctl.paused || ctl.emergencyStop) return this.hold(job, "PAUSED", ctl.reason ?? "factory paused");
       if (HELD_STAGES.has(job.stage as StageName)) return this.release(job); // nothing to execute: never leave it "running"
+      if (this.overBudget(job)) return; // before any new stage (and so any new agent run), and again after each stage's runs have finished
       const keepGoing = await this.runStage(job, job.stage as StageName);
       if (!keepGoing) return;
     }
@@ -378,6 +405,12 @@ export class Engine {
   private afterFailure(job: JobRow, stage: StageName, reason: string, maxRetries: number): boolean {
     const { db } = this.o;
     const failures = job.stageAttempts + 1;
+    // A run the subscription refused is labelled as a plan-limit pause. Retry accounting is unchanged: it still goes through the same backoff.
+    const lastRun = db.select({ u: agentInvocations.usageJson }).from(agentInvocations).where(eq(agentInvocations.jobId, job.id)).orderBy(desc(agentInvocations.id)).get();
+    if (lastRun?.u && /"failure":"rate_limited"/.test(lastRun.u)) {
+      const ex = exhaustedLimit(this.o.claudeLimits(), this.o.now().getTime());
+      this.recordRatePause(job.id, `${stage} hit the plan limit`, ex?.resetsAt ?? null, ex?.window);
+    }
     if (failures > maxRetries) { this.hold(job, "FAILED", `${stage} failed after ${failures} attempt(s): ${reason}`); return false; }
     const notBefore = new Date(this.o.now().getTime() + this.o.backoffBaseMs * 2 ** (failures - 1));
     db.update(jobs).set({ status: "queued", leaseOwner: null, leaseExpiresAt: null, stageAttempts: failures, notBefore, lastError: reason, updatedAt: this.o.now() }).where(eq(jobs.id, job.id)).run();

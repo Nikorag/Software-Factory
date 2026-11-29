@@ -3,6 +3,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { JobsTable } from "@/components/JobsTable";
 import { ClaudeUsagePanel } from "@/components/ClaudeUsage";
+import { UsageOverviewPanel } from "@/components/UsagePanel";
 import { ago, gb } from "@/lib/format";
 import type { Overview as O } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -44,6 +45,7 @@ export function Overview() {
           {o.counts.recentAgentFailures.rateLimited ? <div className="text-loop">{o.counts.recentAgentFailures.rateLimited} rate-limit hit(s) in the last hour</div> : null}
         </CardContent></Card>
       </div>
+      <Card><CardHeader><CardTitle className="text-sm">Usage by model and project</CardTitle></CardHeader><CardContent><UsageOverviewPanel /></CardContent></Card>
       {([["Running now", o.active], ["Queued and waiting", o.queued], ["Recently finished", o.recent]] as const).map(([t, jobs]) => (
         <Card key={t}><CardHeader><CardTitle className="text-sm">{t}</CardTitle></CardHeader><CardContent><JobsTable jobs={[...jobs]} /></CardContent></Card>
       ))}

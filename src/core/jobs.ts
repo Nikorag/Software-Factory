@@ -131,6 +131,30 @@ export function retryJob(db: FactoryDb, id: string, actor: string, resumeAt?: St
 }
 
 /**
+ * Continue a job that was held for exceeding its time or token limit. It resumes at the stage it stopped at, and its limits count only
+ * usage recorded after this moment (the `budget.continue` decision is the baseline), so one continue cannot re-trip the same limit at once.
+ */
+export function continueJob(db: FactoryDb, id: string, actor: string): JobRow {
+  return db.transaction((tx) => {
+    const job = tx.select().from(jobs).where(eq(jobs.id, id)).get();
+    if (!job) throw new JobError(`no such job ${id}`);
+    if (!isBudgetHold(job)) throw new JobError(`job is not held for a usage limit (stage ${job.stage}, status ${job.status})`);
+    const resume = (job.heldFromStage ?? "DISCOVERED") as StageName;
+    const at = new Date();
+    try {
+      tx.update(jobs).set({ stage: resume, status: "queued", heldFromStage: null, stageAttempts: 0, cancelRequested: false, lastError: null, notBefore: null, updatedAt: at }).where(eq(jobs.id, id)).run();
+    } catch (e) {
+      throw new JobError(`cannot continue: another active job exists for this issue (${(e as Error).message})`);
+    }
+    tx.insert(decisions).values({ jobId: id, kind: "budget.continue", decision: `resume at ${resume}`, rationale: `${job.lastError ?? "usage limit reached"}\nLimits now count only usage after this point.`, actor, createdAt: at }).run();
+    return tx.select().from(jobs).where(eq(jobs.id, id)).get()!;
+  });
+}
+
+/** Held by the engine for a usage limit: NEEDS_ATTENTION whose reason starts "Job exceeded its". */
+export const isBudgetHold = (j: { stage: string; lastError: string | null }): boolean => j.stage === "NEEDS_ATTENTION" && (j.lastError ?? "").startsWith("Job exceeded its ");
+
+/**
  * A human's answer to a held job. Recorded durably, together with what was asked (the held job's reason), then the job
  * resumes. Answers to the specification's own open questions resume at remediation (so the spec-writer actually applies
  * them); re-validating the same spec would just block on the same questions again.
