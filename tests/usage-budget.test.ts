@@ -233,6 +233,17 @@ describe("rate-limit pause", () => {
     expect(decisionsOf(other.id).map((d) => d.kind)).not.toContain("rate_limit.pause"); // failed, not paused
   });
 
+  it("a retry from a stage that ran no agent is not labelled a pause because of an earlier rate-limited run of the job", async () => {
+    const job = addJob();
+    const earlierExec = h.db.insert(stageExecutions).values({ jobId: job.id, stage: "DISCOVERED", attempt: 1, outcome: "failed", idempotencyKey: "earlier" }).returning({ id: stageExecutions.id }).get().id;
+    addRun(job.id, { raw: JSON.stringify({ failure: "rate_limited" }), execId: earlierExec });
+    addRun(job.id, { raw: JSON.stringify({ failure: "rate_limited" }) }); // and one linked to no stage at all
+    const handlers: HandlerRegistry = { ...simulatedHandlers(), DISCOVERED: async () => ({ kind: "retry", reason: "flaky git" }) };
+    await engine(handlers).tick(); // plan gate open, so the job runs; the only rate-limited runs are older ones
+    expect(getJob(h.db, job.id)).toMatchObject({ status: "queued", stage: "DISCOVERED", stageAttempts: 1 });
+    expect(decisionsOf(job.id).map((d) => d.kind)).not.toContain("rate_limit.pause");
+  });
+
   it("while the plan gate is closed nothing starts and nothing is written: the job API reports the pause", () => {
     const job = addJob();
     const e = engine(simulatedHandlers(), cfg(), { claudeLimits: () => exhausted(Date.now() + 3_600_000) });
