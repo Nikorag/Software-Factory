@@ -5,6 +5,7 @@ import { promisify } from "node:util";
 import { and, count, eq, gte, isNotNull, sql } from "drizzle-orm";
 import type { FactoryDb } from "../db/client.js";
 import { isAwaitingMerge } from "../core/jobs.js";
+import { sandboxBackendName } from "../exec/sandbox.js";
 import { agentInvocations, jobs, linearOutbox } from "../db/schema.js";
 
 const run = promisify(execFile);
@@ -128,7 +129,7 @@ export class HealthChecker {
     for (const t of d.trackers?.() ?? []) out.push(this.probe(t.name, async () => ({ status: "ok", detail: `authenticated as ${(await t.viewer()).name}` }), refresh));
     if (!d.trackers && d.linearViewer) out.push(this.probe(d.trackerName ?? "linear", async () => ({ status: "ok", detail: `authenticated as ${(await d.linearViewer!()).name}` }), refresh));
     if (d.ghAuth) out.push(this.probe("github", async () => (/Logged in/.test(await d.ghAuth!()) ? { status: "ok", detail: "gh is authenticated" } : { status: "fail", detail: "gh is not logged in" }), refresh));
-    if (d.sandboxAvailable) out.push(this.probe("sandbox", async () => (d.sandboxAvailable!() ? { status: "ok", detail: "sandbox-exec available: project code runs confined" } : { status: "fail", detail: "sandbox-exec missing: project commands will be refused" }), refresh));
+    if (d.sandboxAvailable) out.push(this.probe("sandbox", async () => (d.sandboxAvailable!() ? { status: "ok", detail: `${sandboxBackendName()} available: project code runs confined` } : { status: "fail", detail: `${sandboxBackendName()} sandbox unavailable: project commands will be refused` }), refresh));
     if (d.specifyInstalled) out.push(this.probe("spec kit", async () => (d.specifyInstalled!() ? { status: "ok", detail: "specify installed" } : { status: "warn", detail: "specify not found (needed to onboard projects)" }), refresh));
     if (d.localModels) out.push(this.probe("local model", async () => { const m = await d.localModels!(); return m.length ? { status: "ok", detail: `${m.length} model(s) loaded` } : { status: "warn", detail: "server up, no model loaded" }; }, refresh));
     return Promise.all(out);

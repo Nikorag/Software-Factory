@@ -1,15 +1,17 @@
+import { spawnSync } from "node:child_process";
 import { existsSync, realpathSync, writeFileSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
 /**
- * macOS `sandbox-exec` profile for running *project code* (tests, lint, installs). Properties, each verified in
- * tests/exec.test.ts against the real sandbox:
+ * Sandbox for running *project code* (tests, lint, installs), one backend per platform: macOS `sandbox-exec` (SBPL profile) and
+ * Linux bubblewrap (`bwrap`). Windows has no backend. Properties, each verified in tests/exec.test.ts against the real sandbox:
  *  - no network unless explicitly allowed (installs only);
  *  - writes only inside the worktree, temp dirs and listed cache dirs;
- *  - file *contents* under $HOME are unreadable except the worktree and toolchain locations, so ~/.ssh, ~/.aws,
- *    ~/.claude, ~/.software-factory (database, other projects) and other repositories cannot be read or exfiltrated.
- * (Metadata reads stay allowed because path resolution needs them. This is defence in depth, not a VM.)
+ *  - macOS: file *contents* under $HOME are unreadable except the worktree and toolchain locations. Linux: $HOME is replaced by
+ *    an empty tmpfs and only those locations are re-bound read-only. Either way ~/.ssh, ~/.aws, ~/.claude, ~/.software-factory
+ *    (database, other projects) and other repositories cannot be read or exfiltrated.
+ * (macOS metadata reads stay allowed because path resolution needs them. This is defence in depth, not a VM. See ADR 0019.)
  */
 export interface SandboxOptions {
   worktree: string;
@@ -63,11 +65,88 @@ export function buildProfile(o: SandboxOptions): string {
   ].filter(Boolean).join("\n");
 }
 
-export const sandboxAvailable = (): boolean => process.platform === "darwin" && existsSync("/usr/bin/sandbox-exec");
+/** One platform's way of confining a command. `prefix` returns the argv that runs a command inside it. */
+export interface SandboxBackend {
+  name: string;
+  hint: string; // how to fix it when `available()` is false
+  available(): boolean;
+  /** `scratchDir` holds the factory's own sandbox files (profile, caches); the command must not be able to rewrite them. */
+  prefix(opts: SandboxOptions, scratchDir: string, kind?: string): string[];
+}
 
-/** Writes the profile (mode 0600) and returns the argv prefix that runs a command inside it. */
-export function sandboxPrefix(o: SandboxOptions, profilePath: string): string[] {
-  mkdirSync(dirname(profilePath), { recursive: true });
-  writeFileSync(profilePath, buildProfile(o), { mode: 0o600 });
-  return ["/usr/bin/sandbox-exec", "-f", profilePath];
+export const macosBackend: SandboxBackend = {
+  name: "sandbox-exec",
+  hint: "sandbox-exec ships with macOS (/usr/bin/sandbox-exec); it is missing, so reinstall or repair macOS",
+  available: () => process.platform === "darwin" && existsSync("/usr/bin/sandbox-exec"),
+  /** Writes the profile (mode 0600) and returns the argv prefix that runs a command inside it. */
+  prefix(o, scratchDir, kind = "test") {
+    const profilePath = join(scratchDir, `sandbox-${kind}.sb`);
+    mkdirSync(dirname(profilePath), { recursive: true });
+    writeFileSync(profilePath, buildProfile(o), { mode: 0o600 });
+    return ["/usr/bin/sandbox-exec", "-f", profilePath];
+  },
+};
+
+/** Never readable on Linux, even when a toolchain entry would cover them. */
+const LINUX_HIDDEN = [".ssh", ".aws", ".gnupg", ".claude", ".config/gh", ".software-factory", ".local/share/keyrings"];
+const within = (p: string, dir: string) => p === dir || p.startsWith(`${dir}/`);
+
+/**
+ * bwrap argv, read top to bottom (later mounts win): read-only root, private /dev /proc and temp dirs, $HOME replaced by an empty
+ * tmpfs with only toolchain dirs, the shared .git and the worktree put back, then the writable cache dirs. Loopback: the new network
+ * namespace has its own `lo` (bwrap brings it up), so with `network` off a command can talk to itself on 127.0.0.1 but never to
+ * services on the host or anything external. That makes `loopback` implicit on Linux and stricter than macOS (ADR 0019).
+ */
+export function bwrapArgs(o: SandboxOptions, scratchDir: string): string[] {
+  const home = real(o.home ?? homedir());
+  const wt = real(o.worktree);
+  const under = (rels: string[]) => rels.map((r) => join(home, r)).filter((p) => !LINUX_HIDDEN.some((h) => within(p, join(home, h))));
+  const readOk = under(o.readAllow ?? DEFAULT_READ_ALLOW).map(real);
+  const hide = LINUX_HIDDEN.map((h) => join(home, h)).filter((h) => readOk.some((r) => within(h, r)));
+  const writeOk = under(o.writeAllow ?? []).map(real);
+  const bind = (flag: string, p: string) => [flag, p, p];
+  return [
+    "--die-with-parent", "--unshare-pid", "--unshare-ipc", "--unshare-uts",
+    ...(o.network ? [] : ["--unshare-net"]),
+    "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+    "--tmpfs", "/tmp", "--tmpfs", "/var/tmp",
+    "--tmpfs", home,
+    ...readOk.flatMap((p) => bind("--ro-bind-try", p)),
+    ...hide.flatMap((p) => ["--tmpfs", p]),
+    ...(o.gitCommonDir ? bind("--ro-bind-try", real(o.gitCommonDir)) : []),
+    ...bind("--ro-bind-try", real(scratchDir)), // the factory's own files: readable, never writable
+    ...writeOk.flatMap((p) => bind("--bind-try", p)),
+    ...(o.writeDirs ?? []).flatMap((d) => bind("--bind", real(d))),
+    ...bind("--bind", wt),
+    "--remount-ro", home, // last: the (empty) home itself takes no writes; the rw binds above are separate mounts and stay writable
+    "--chdir", wt,
+  ];
+}
+
+const BWRAP_PROBE = ["--die-with-parent", "--unshare-pid", "--unshare-net", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "true"];
+/** Runs bwrap for real: a binary that is present but cannot create namespaces (Ubuntu 24.04 AppArmor, containers) is unavailable. */
+export function probeBwrap(spawn: typeof spawnSync = spawnSync): boolean {
+  try { return spawn("bwrap", BWRAP_PROBE, { stdio: "ignore", timeout: 10_000 }).status === 0; } catch { return false; }
+}
+let bwrapWorks: boolean | undefined;
+
+export const linuxBackend: SandboxBackend = {
+  name: "bubblewrap",
+  hint: "install bubblewrap (Debian/Ubuntu: sudo apt install bubblewrap; Fedora: sudo dnf install bubblewrap; Arch: sudo pacman -S bubblewrap). If it is installed, your kernel or AppArmor blocks unprivileged user namespaces: on Ubuntu 24.04 run `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` or add an AppArmor profile for bwrap",
+  available: () => (bwrapWorks ??= probeBwrap()),
+  prefix: (o, scratchDir) => ["bwrap", ...bwrapArgs(o, scratchDir)],
+};
+
+/** The backend for this platform (none on Windows). */
+export const currentBackend = (platform: string = process.platform): SandboxBackend | undefined =>
+  platform === "darwin" ? macosBackend : platform === "linux" ? linuxBackend : undefined;
+
+export const sandboxAvailable = (): boolean => currentBackend()?.available() ?? false;
+/** For messages and health output. */
+export const sandboxBackendName = (): string => currentBackend()?.name ?? `no sandbox for ${process.platform}`;
+
+export function sandboxPrefix(o: SandboxOptions, scratchDir: string, kind?: string): string[] {
+  const b = currentBackend();
+  if (!b) throw new Error(`no sandbox backend for ${process.platform}`);
+  return b.prefix(o, scratchDir, kind);
 }

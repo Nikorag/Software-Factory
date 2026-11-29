@@ -68,6 +68,38 @@ describe.skipIf(process.platform !== "darwin")("install.sh preflight", () => {
   });
 });
 
+// `uname` is stubbed, so this runs on any host.
+describe("install.sh preflight on Linux (bubblewrap)", () => {
+  const LINUX = { ...GOOD, uname: "echo Linux", bwrap: "exit 0" };
+  it("accepts Linux when bwrap is installed and works, and says so", () => {
+    const r = check(LINUX);
+    expect(r.code).toBe(0);
+    expect(r.out).toContain("✓ Linux");
+    expect(r.out).toContain("✓ bubblewrap (sandbox)");
+    expect(r.touched).toEqual([]);
+  });
+  it("fails with an install hint when bwrap is missing, changing nothing", () => {
+    const { bwrap: _b, ...rest } = LINUX; void _b;
+    const r = check(rest);
+    expect(r.code).not.toBe(0);
+    expect(r.out).toContain("✗ bubblewrap ('bwrap', the project-command sandbox) is not installed");
+    expect(r.out).toContain("fix: Debian/Ubuntu: sudo apt install bubblewrap");
+    expect(r.touched).toEqual([]);
+  });
+  it("fails when bwrap is present but cannot create namespaces", () => {
+    const r = check({ ...LINUX, bwrap: "exit 1" });
+    expect(r.code).not.toBe(0);
+    expect(r.out).toContain("✗ bubblewrap is installed but cannot create its sandbox");
+    expect(r.out).toContain("apparmor_restrict_unprivileged_userns");
+  });
+  it("still rejects other systems, naming Windows as unsupported", () => {
+    const r = check({ ...GOOD, uname: "echo MINGW64_NT" });
+    expect(r.code).not.toBe(0);
+    expect(r.out).toContain("macOS or Linux is required (found MINGW64_NT)");
+    expect(r.out).toContain("Windows is not supported");
+  });
+});
+
 /** A real (local) install: real git against a local origin with a release tag; pnpm and the checked tools stubbed. */
 describe.skipIf(process.platform !== "darwin")("install.sh download and re-run", () => {
   function setup() {
