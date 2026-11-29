@@ -24,6 +24,9 @@ export type AutonomyLevel = z.infer<typeof AutonomyLevel>;
  */
 export const PlanningMode = z.enum(["haiku_prompt", "speckit"]);
 export type PlanningMode = z.infer<typeof PlanningMode>;
+/** Which ticket sizes stop a job for a split: too_large = only too-large tickets; medium = medium and too-large; off = never. */
+export const SizeCheck = z.enum(["off", "medium", "too_large"]);
+export type SizeCheck = z.infer<typeof SizeCheck>;
 
 /**
  * MCP servers agents may use. Definitions live ONLY in factory.yaml (profile) and are selected by name per project (projects.yaml
@@ -95,6 +98,8 @@ export const FactoryConfig = z.object({
     planning_mode: PlanningMode.default("haiku_prompt"),
     // How many times Claude may resolve merge conflicts with the target branch for one pull request before a human is asked.
     max_conflict_resolutions: z.number().int().min(0).max(10).default(3),
+    // Ticket sizing at REQUIREMENTS_ANALYSIS (haiku_prompt mode). A project's overrides.sizeCheck beats this.
+    size_check: SizeCheck.default("too_large"),
   }).prefault({}),
   mcp: McpConfig.prefault({}),
   dryRun: z.boolean().default(false),
@@ -206,6 +211,7 @@ export const ProjectOverrides = z.object({
   maxConcurrentJobs: z.number().int().min(1).max(8).optional(), // jobs of THIS project running at once (default 1: each job has its own worktree, but tickets in one repository tend to touch the same files)
   maxRemediationAttempts: z.number().int().min(0).max(10).optional(),
   maxImplementationPasses: z.number().int().min(1).max(10).optional(),
+  sizeCheck: SizeCheck.optional(), // this project's override of workflow.size_check
   agentAccess: z.enum(["restricted", "unrestricted"]).optional(), // this project's override of factory.agentAccess
   mcpServers: z.array(McpServerName).optional(), // which of the profile's MCP servers this project's agents get: beats factory.mcp.defaultServers; [] = none; left out = follow the profile
   // independent_review: null = this project skips the independent review; left out = follow the global setting.

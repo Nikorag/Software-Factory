@@ -89,7 +89,7 @@ export function createContext(config: LoadedConfig, opts: { db?: DbHandle; logge
   const planningMode = () => planningModeOf(config);
   // REQUIREMENTS_ANALYSIS is the one stage both planning modes share: in haiku_prompt mode the Spec Kit stages after it are skipped by the workflow.
   const speckit = createSpecKitHandlers(stageDeps);
-  const prompt = createPromptHandlers(stageDeps);
+  const prompt = createPromptHandlers({ ...stageDeps, sizeCheck: (id) => config.projects.projects.find((p) => p.id === id)?.overrides?.sizeCheck ?? config.factory.workflow.size_check });
   const specHandlers: HandlerRegistry = { ...speckit, REQUIREMENTS_ANALYSIS: (ctx) => (planningMode() === "speckit" ? speckit.REQUIREMENTS_ANALYSIS : prompt.REQUIREMENTS_ANALYSIS)(ctx) };
   const handlers: HandlerRegistry = {
     ...createIntakeHandlers({ db: handle.db, linear, linearConfig: config.linear, linearNames: (id) => trackers.names(trackers.idOf(project(id))), project }),
