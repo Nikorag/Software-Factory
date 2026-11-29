@@ -136,7 +136,7 @@ export const FactoryConfig = z.object({
   // Delivery is PR-only by decision: the factory opens pull requests and never merges them. `auto` does not exist yet.
   mergeMode: z.literal("pr-only").default("pr-only"),
   maxConcurrentJobs: z.number().int().min(1).default(1),
-  // Project commands (install/build/test/lint/typecheck) run under macOS sandbox-exec: no network (installs excepted),
+  // Project commands (install/build/test/lint/typecheck) run in a sandbox (macOS sandbox-exec, Linux bubblewrap): no network (installs excepted),
   // writes only inside the worktree/temp, no reading of credentials. `required: true` refuses to run them unconfined.
   sandbox: z.object({ required: z.boolean().default(true), readAllow: z.array(z.string()).optional(), writeAllow: z.array(z.string()).optional() }).prefault({}),
   // How much freedom the implementer agent has. `restricted` (default): an allowlist of git commands plus the project's checks.
