@@ -6,12 +6,20 @@ export interface PrInfo {
   headRefName: string; headRefOid: string; baseRefName: string; mergedAt: string | null;
   mergeable: string; mergeStateStatus: string; reviewDecision: string;
 }
-export type Bucket = "pass" | "fail" | "pending" | "skipping" | "cancel";
+/** An invisible marker on every reply the factory posts on a thread, so it never mistakes its own words for a reviewer's request. */
+export const FACTORY_MARK = "<!-- software-factory -->";
+export type Bucket ="pass" | "fail" | "pending" | "skipping" | "cancel";
 /**
  * A comment on a pull request: in the conversation (`ic:`), inline on the diff (`rc:`, with its file and line) or a review's summary (`rv:`).
  * `association` is GitHub's author_association (OWNER, MEMBER, COLLABORATOR, CONTRIBUTOR, NONE...), used to decide whose instructions count.
  */
-export interface PrComment { id: string; author: string; association: string; body: string; url: string; path: string | null; line: number | null; createdAt: string }
+export interface PrComment {
+  id: string; author: string; association: string; body: string; url: string; path: string | null; line: number | null; createdAt: string;
+  /** The comment this one replies to (same id form), when it is a reply in a thread. */
+  parent?: string | null;
+  /** A review summary's state (APPROVED, CHANGES_REQUESTED, COMMENTED, DISMISSED...). */
+  state?: string;
+}
 export interface CheckInfo { name: string; workflow: string; bucket: Bucket; state: string; link: string }
 
 /** Everything delivery needs from GitHub. Note what is absent: there is no merge operation. The factory never merges. */
@@ -25,6 +33,8 @@ export interface GitHubClient {
   commentOnPr(repo: string, number: number, body: string): Promise<void>;
   /** Every comment on the PR (conversation, inline and review summaries), oldest first. */
   prComments(repo: string, number: number): Promise<PrComment[]>;
+  /** Reply on an inline review thread (`commentId` is a `rc:` id). Never resolves or dismisses the thread: there is no such operation. */
+  replyToThread(repo: string, number: number, commentId: string, body: string): Promise<void>;
 }
 
 export class GitHubError extends Error {
@@ -128,11 +138,20 @@ export function createGhClient(opts: { account?: string; run?: GhExec } = {}): G
       const base = "{id, author: .user.login, association: .author_association, body: (.body // \"\"), url: .html_url";
       const [ic, rc, rv] = await Promise.all([
         lines(`repos/${repo}/issues/${number}/comments`, `${base}, createdAt: .created_at}`),
-        lines(`repos/${repo}/pulls/${number}/comments`, `${base}, createdAt: .created_at, path, line: (.line // .original_line)}`),
-        lines(`repos/${repo}/pulls/${number}/reviews`, `${base}, createdAt: .submitted_at}`),
+        lines(`repos/${repo}/pulls/${number}/comments`, `${base}, createdAt: .created_at, path, line: (.line // .original_line), parent: .in_reply_to_id}`),
+        lines(`repos/${repo}/pulls/${number}/reviews`, `${base}, createdAt: .submitted_at, state}`),
       ]);
-      const as = (prefix: string) => (r: Record<string, unknown>): PrComment => ({ id: `${prefix}:${r.id}`, author: String(r.author ?? ""), association: String(r.association ?? "NONE"), body: String(r.body ?? ""), url: String(r.url ?? ""), path: (r.path as string) ?? null, line: typeof r.line === "number" ? r.line : null, createdAt: String(r.createdAt ?? "") });
+      const as = (prefix: string) => (r: Record<string, unknown>): PrComment => ({
+        id: `${prefix}:${r.id}`, author: String(r.author ?? ""), association: String(r.association ?? "NONE"), body: String(r.body ?? ""), url: String(r.url ?? ""),
+        path: (r.path as string) ?? null, line: typeof r.line === "number" ? r.line : null, createdAt: String(r.createdAt ?? ""),
+        ...(r.parent != null ? { parent: `${prefix}:${r.parent}` } : {}), ...(typeof r.state === "string" ? { state: r.state } : {}),
+      });
       return [...ic.map(as("ic")), ...rc.map(as("rc")), ...rv.map(as("rv"))].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    },
+    async replyToThread(repo, number, commentId, body) {
+      const id = /^rc:(\d+)$/.exec(commentId)?.[1];
+      if (!id) throw new GitHubError(`cannot reply to ${commentId}: only inline review comments (rc:) have a thread`, false);
+      await gh(["api", "--method", "POST", `repos/${repo}/pulls/${number}/comments/${id}/replies`, "-f", `body=${clampGithubBody(body)}`]);
     },
   };
 }

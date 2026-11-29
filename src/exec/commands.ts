@@ -2,7 +2,7 @@ import { join } from "node:path";
 import { agentEnv } from "../agents/env.js";
 import { runProcess, type RunResult } from "../agents/process.js";
 import { mkdirSync } from "node:fs";
-import { DEFAULT_WRITE_ALLOW, sandboxAvailable, sandboxPrefix, type SandboxOptions } from "./sandbox.js";
+import { DEFAULT_WRITE_ALLOW, sandboxAvailable, sandboxBackendName, sandboxPrefix, type SandboxOptions } from "./sandbox.js";
 
 export type CommandKind = "install" | "build" | "test" | "lint" | "typecheck" | "visual";
 
@@ -22,7 +22,7 @@ export interface CommandResult {
 
 export class SandboxUnavailable extends Error {
   constructor() {
-    super("sandbox-exec is not available, and sandboxing is required (set factory.sandbox.required: false to run project commands unconfined, which is NOT recommended)");
+    super(`the ${sandboxBackendName()} sandbox is not available, and sandboxing is required (set factory.sandbox.required: false to run project commands unconfined, which is NOT recommended)`);
     this.name = "SandboxUnavailable";
   }
 }
@@ -62,7 +62,7 @@ export async function runProjectCommand(o: RunCommandOptions, deps: { run?: type
     worktree: o.worktree, network: isInstall, loopback: o.sandbox?.loopback, home: o.sandbox?.home, readAllow: o.sandbox?.readAllow, gitCommonDir: o.sandbox?.gitCommonDir,
     writeAllow: isInstall ? (o.sandbox?.writeAllow ?? DEFAULT_WRITE_ALLOW) : undefined, // only installs may touch package-manager caches
   };
-  const prefix = useSandbox ? sandboxPrefix(opts, join(o.profileDir, `sandbox-${o.kind}.sb`)) : [];
+  const prefix = useSandbox ? sandboxPrefix(opts, o.profileDir, o.kind) : [];
   const argv = [...prefix, "/bin/sh", "-c", o.command];
   const r: RunResult = await run({
     cmd: argv[0]!, args: argv.slice(1), cwd: o.worktree, env: agentEnv(process.env, { NO_COLOR: "1", FORCE_COLOR: "0", ...(useSandbox ? toolEnv : {}) }),
