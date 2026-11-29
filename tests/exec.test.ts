@@ -147,7 +147,7 @@ sb("sandboxed project commands (real sandbox: sandbox-exec on macOS, bubblewrap 
   });
   it("an install can create its package cache even when the cache dir does not exist yet (fresh account)", async () => {
     const w = world();
-    const r = await run(w, `echo cached > ${w.home}/.npm/entry && cat ${w.home}/.npm/entry`, { kind: "install" });
+    const r = await run(w, `mkdir -p ${w.home}/.npm/_cacache && echo cached > ${w.home}/.npm/_cacache/entry && cat ${w.home}/.npm/_cacache/entry`, { kind: "install" });
     expect(r.tail).toContain("cached");
     expect(r.ok).toBe(true);
   });
@@ -280,17 +280,22 @@ describe("linux bubblewrap argv (pure: runs on any host)", () => {
     expect(idx(a, "--tmpfs", join(home, ".local/share/keyrings"))).toBeGreaterThan(idx(a, "--ro-bind-try", join(home, ".local"), join(home, ".local")));
   });
   it("hides filesystem sockets under /run: all of it for checks, /run/user and the docker socket for installs", () => {
-    expect(idx(bwrapArgs({ ...base, network: false }, "/prof"), "--tmpfs", "/run")).toBeGreaterThan(idx(bwrapArgs({ ...base, network: false }, "/prof"), "--ro-bind", "/", "/"));
-    const inst = bwrapArgs({ ...base, network: true }, "/prof");
+    const yes = () => true, no = () => false; // host paths are injected: the result must not depend on the machine running the test
+    const chk = bwrapArgs({ ...base, network: false }, "/prof", yes);
+    expect(idx(chk, "--tmpfs", "/run")).toBeGreaterThan(idx(chk, "--ro-bind", "/", "/"));
+    const inst = bwrapArgs({ ...base, network: true }, "/prof", yes);
     expect(idx(inst, "--tmpfs", "/run/user")).toBeGreaterThanOrEqual(0);
+    expect(idx(inst, "--ro-bind", "/dev/null", "/run/docker.sock")).toBeGreaterThanOrEqual(0);
     expect(inst).not.toContain("--unshare-net"); // installs share the host network, including its loopback (documented)
     // each mask only when the path exists (bwrap cannot create mountpoints in the read-only root)
-    expect(idx(inst, "--tmpfs", "/run/user") >= 0).toBe(existsSync("/run/user"));
-    expect(idx(inst, "--ro-bind", "/dev/null", "/run/docker.sock") >= 0).toBe(existsSync("/run/docker.sock"));
+    const none = bwrapArgs({ ...base, network: true }, "/prof", no);
+    expect(none).not.toContain("/run/user");
+    expect(none).not.toContain("/run/docker.sock");
+    expect(bwrapArgs({ ...base, network: false }, "/prof", no)).not.toContain("/run");
   });
   it("lets only installs write package-manager caches, as writable binds", () => {
     const test = bwrapArgs({ ...base, network: false }, "/prof");
-    expect(test).not.toContain("/home/u/.npm");
+    expect(idx(test, "--bind", "/home/u/.npm", "/home/u/.npm")).toBe(-1); // (.npm may still be a read-only toolchain bind)
     const inst = bwrapArgs({ ...base, network: true, writeAllow: [".npm", ".ssh"] }, "/prof");
     expect(idx(inst, "--bind", "/home/u/.npm", "/home/u/.npm")).toBeGreaterThanOrEqual(0);
     expect(inst).not.toContain("/home/u/.ssh");

@@ -97,13 +97,13 @@ const within = (p: string, dir: string) => p === dir || p.startsWith(`${dir}/`);
  * namespace has its own `lo` (bwrap brings it up), so with `network` off a command can talk to itself on 127.0.0.1 but never to
  * services on the host or anything external. That makes `loopback` implicit on Linux and stricter than macOS (ADR 0019).
  */
-export function bwrapArgs(o: SandboxOptions, scratchDir: string): string[] {
+export function bwrapArgs(o: SandboxOptions, scratchDir: string, exists: (p: string) => boolean = existsSync): string[] {
   const home = real(o.home ?? homedir());
   const wt = real(o.worktree);
   const under = (rels: string[]) => rels.map((r) => join(home, r)).filter((p) => !LINUX_HIDDEN.some((h) => within(p, join(home, h))));
   const readOk = under(o.readAllow ?? DEFAULT_READ_ALLOW).map(real);
   // Only credential paths that exist: bwrap cannot create a missing mountpoint inside a read-only bind.
-  const hide = LINUX_HIDDEN.map((h) => join(home, h)).filter((h) => readOk.some((r) => within(h, r)) && existsSync(h));
+  const hide = LINUX_HIDDEN.map((h) => join(home, h)).filter((h) => readOk.some((r) => within(h, r)) && exists(h));
   const writeOk = under(o.writeAllow ?? []).map(real);
   const bind = (flag: string, p: string) => [flag, p, p];
   return [
@@ -114,7 +114,7 @@ export function bwrapArgs(o: SandboxOptions, scratchDir: string): string[] {
     // Filesystem sockets (docker, ssh-agent, keyrings under /run) are not network: hide them. Installs keep /run for DNS (systemd-resolved
     // stub) so only the per-user dir is blanked and the docker socket is covered by /dev/null.
     // (Only paths that exist: bwrap cannot create a mountpoint in the read-only root.)
-    ...(o.network ? [...(existsSync("/run/user") ? ["--tmpfs", "/run/user"] : []), ...(existsSync("/run/docker.sock") ? ["--ro-bind", "/dev/null", "/run/docker.sock"] : [])] : existsSync("/run") ? ["--tmpfs", "/run"] : []),
+    ...(o.network ? [...(exists("/run/user") ? ["--tmpfs", "/run/user"] : []), ...(exists("/run/docker.sock") ? ["--ro-bind", "/dev/null", "/run/docker.sock"] : [])] : exists("/run") ? ["--tmpfs", "/run"] : []),
     "--tmpfs", home,
     ...readOk.flatMap((p) => bind("--ro-bind-try", p)),
     ...hide.flatMap((p) => ["--tmpfs", p]),
