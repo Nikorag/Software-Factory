@@ -145,6 +145,18 @@ sb("sandboxed project commands (real sandbox: sandbox-exec on macOS, bubblewrap 
     expect(stray.tail).toMatch(DENIED);
     expect(existsSync(join(w.home, "elsewhere.txt"))).toBe(false);
   });
+  it("an install can create its package cache even when the cache dir does not exist yet (fresh account)", async () => {
+    const w = world();
+    const r = await run(w, `echo cached > ${w.home}/.npm/entry && cat ${w.home}/.npm/entry`, { kind: "install" });
+    expect(r.tail).toContain("cached");
+    expect(r.ok).toBe(true);
+  });
+  it.skipIf(process.platform !== "linux")("a Unix socket outside $HOME and /tmp (under /run) is unreachable from a check", async () => {
+    const w = world();
+    const r = await run(w, `ls /run/user /run/docker.sock 2>&1; echo done`);
+    expect(r.tail).toContain("done");
+    expect(r.tail).not.toMatch(/docker\.sock\n/);
+  });
   it("gives commands a scrubbed environment (no tokens, no API keys)", async () => {
     const w = world();
     process.env.LINEAR_API_KEY = "lin_secret"; process.env.GH_TOKEN = "gh_secret"; process.env.ANTHROPIC_API_KEY = "sk_secret";
@@ -247,15 +259,28 @@ describe("linux bubblewrap argv (pure: runs on any host)", () => {
     expect(idx(a, "--ro-bind-try", "/home/u/.software-factory/projects/app/.git", "/home/u/.software-factory/projects/app/.git")).toBeGreaterThanOrEqual(0);
     expect(a).not.toContain("/home/u/.ssh"); // asked for, but a credential: refused
     expect(a).not.toContain("/home/u/.config/gh/hosts");
-    // a toolchain parent that contains a credential dir gets that dir blanked again
-    expect(idx(a, "--tmpfs", "/home/u/.local/share/keyrings")).toBeGreaterThan(idx(a, "--ro-bind-try", "/home/u/.local", "/home/u/.local"));
     expect(a.join(" ")).not.toMatch(/--(ro-)?bind(-try)? \/home\/u(\s|$)/);
+  });
+  it("blanks a credential dir inside a toolchain parent only when it exists (bwrap cannot create a mountpoint in a read-only bind)", () => {
+    const home = scratch();
+    mkdirSync(join(home, ".local", "share"), { recursive: true });
+    const without = bwrapArgs({ worktree: join(home, "wt"), network: false, home, readAllow: [".local"] }, "/prof");
+    expect(without).not.toContain(join(home, ".local/share/keyrings"));
+    mkdirSync(join(home, ".local", "share", "keyrings"));
+    const a = bwrapArgs({ worktree: join(home, "wt"), network: false, home, readAllow: [".local"] }, "/prof");
+    expect(idx(a, "--tmpfs", join(home, ".local/share/keyrings"))).toBeGreaterThan(idx(a, "--ro-bind-try", join(home, ".local"), join(home, ".local")));
+  });
+  it("hides filesystem sockets under /run: all of it for checks, /run/user and the docker socket for installs", () => {
+    expect(idx(bwrapArgs({ ...base, network: false }, "/prof"), "--tmpfs", "/run")).toBeGreaterThan(idx(bwrapArgs({ ...base, network: false }, "/prof"), "--ro-bind", "/", "/"));
+    const inst = bwrapArgs({ ...base, network: true }, "/prof");
+    expect(idx(inst, "--tmpfs", "/run/user")).toBeGreaterThanOrEqual(0);
+    expect(idx(inst, "--ro-bind-try", "/dev/null", "/run/docker.sock")).toBeGreaterThanOrEqual(0);
   });
   it("lets only installs write package-manager caches, as writable binds", () => {
     const test = bwrapArgs({ ...base, network: false }, "/prof");
-    expect(test).not.toContain("--bind-try");
+    expect(test).not.toContain("/home/u/.npm");
     const inst = bwrapArgs({ ...base, network: true, writeAllow: [".npm", ".ssh"] }, "/prof");
-    expect(idx(inst, "--bind-try", "/home/u/.npm", "/home/u/.npm")).toBeGreaterThanOrEqual(0);
+    expect(idx(inst, "--bind", "/home/u/.npm", "/home/u/.npm")).toBeGreaterThanOrEqual(0);
     expect(inst).not.toContain("/home/u/.ssh");
   });
 });

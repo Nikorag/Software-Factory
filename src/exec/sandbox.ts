@@ -102,7 +102,8 @@ export function bwrapArgs(o: SandboxOptions, scratchDir: string): string[] {
   const wt = real(o.worktree);
   const under = (rels: string[]) => rels.map((r) => join(home, r)).filter((p) => !LINUX_HIDDEN.some((h) => within(p, join(home, h))));
   const readOk = under(o.readAllow ?? DEFAULT_READ_ALLOW).map(real);
-  const hide = LINUX_HIDDEN.map((h) => join(home, h)).filter((h) => readOk.some((r) => within(h, r)));
+  // Only credential paths that exist: bwrap cannot create a missing mountpoint inside a read-only bind.
+  const hide = LINUX_HIDDEN.map((h) => join(home, h)).filter((h) => readOk.some((r) => within(h, r)) && existsSync(h));
   const writeOk = under(o.writeAllow ?? []).map(real);
   const bind = (flag: string, p: string) => [flag, p, p];
   return [
@@ -110,12 +111,15 @@ export function bwrapArgs(o: SandboxOptions, scratchDir: string): string[] {
     ...(o.network ? [] : ["--unshare-net"]),
     "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
     "--tmpfs", "/tmp", "--tmpfs", "/var/tmp",
+    // Filesystem sockets (docker, ssh-agent, keyrings under /run) are not network: hide them. Installs keep /run for DNS (systemd-resolved
+    // stub) so only the per-user dir is blanked and the docker socket is covered by /dev/null.
+    ...(o.network ? ["--tmpfs", "/run/user", "--ro-bind-try", "/dev/null", "/run/docker.sock"] : ["--tmpfs", "/run"]),
     "--tmpfs", home,
     ...readOk.flatMap((p) => bind("--ro-bind-try", p)),
     ...hide.flatMap((p) => ["--tmpfs", p]),
     ...(o.gitCommonDir ? bind("--ro-bind-try", real(o.gitCommonDir)) : []),
     ...bind("--ro-bind-try", real(scratchDir)), // the factory's own files: readable, never writable
-    ...writeOk.flatMap((p) => bind("--bind-try", p)),
+    ...writeOk.flatMap((p) => bind("--bind", p)),
     ...(o.writeDirs ?? []).flatMap((d) => bind("--bind", real(d))),
     ...bind("--bind", wt),
     "--remount-ro", home, // last: the (empty) home itself takes no writes; the rw binds above are separate mounts and stay writable
@@ -134,7 +138,12 @@ export const linuxBackend: SandboxBackend = {
   name: "bubblewrap",
   hint: "install bubblewrap (Debian/Ubuntu: sudo apt install bubblewrap; Fedora: sudo dnf install bubblewrap; Arch: sudo pacman -S bubblewrap). If it is installed, your kernel or AppArmor blocks unprivileged user namespaces: on Ubuntu 24.04 run `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` or add an AppArmor profile for bwrap",
   available: () => (bwrapWorks ??= probeBwrap()),
-  prefix: (o, scratchDir) => ["bwrap", ...bwrapArgs(o, scratchDir)],
+  prefix(o, scratchDir) {
+    // Writable cache dirs must exist to be bound (and $HOME is read-only), like a fresh account on macOS where writes just create them.
+    const home = real(o.home ?? homedir());
+    for (const r of o.writeAllow ?? []) { const p = join(home, r); if (!LINUX_HIDDEN.some((h) => within(p, join(home, h)))) mkdirSync(p, { recursive: true }); }
+    return ["bwrap", ...bwrapArgs(o, scratchDir)];
+  },
 };
 
 /** The backend for this platform (none on Windows). */

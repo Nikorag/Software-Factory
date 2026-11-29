@@ -1,4 +1,4 @@
-import { chmodSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, symlinkSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { describe, expect, it } from "vitest";
@@ -12,7 +12,12 @@ const stub = (dir: string, name: string, body = "exit 0") => { const f = join(di
 function check(tools: Record<Tool, string | true>) {
   const bin = tmp(), home = tmp();
   for (const [n, body] of Object.entries(tools)) stub(bin, n, body === true ? "exit 0" : body);
-  const r = spawnSync("/bin/bash", [INSTALL, "--check"], { env: { PATH: `${bin}:/usr/bin:/bin`, HOME: home, FACTORY_HOME: join(home, "fh"), FACTORY_REF: "main" }, encoding: "utf8" });
+  // System tools via symlinks to a fixed list, so a real system-wide bwrap (Linux CI) is never found unless stubbed.
+  const sys = tmp();
+  for (const n of ["sed", "sort", "tail", "head", "grep", "cat", "tr", "env", "dirname", "basename", "mkdir", "uname", "ls", "printf"]) {
+    for (const d of ["/usr/bin", "/bin"]) if (existsSync(join(d, n)) && !existsSync(join(sys, n))) symlinkSync(join(d, n), join(sys, n));
+  }
+  const r = spawnSync("/bin/bash", [INSTALL, "--check"], { env: { PATH: `${bin}:${sys}`, HOME: home, FACTORY_HOME: join(home, "fh"), FACTORY_REF: "main" }, encoding: "utf8" });
   return { out: `${r.stdout}${r.stderr}`.replace(/\x1b\[[0-9;]*m/g, ""), code: r.status, home, touched: readdirSync(home) };
 }
 const GOOD = {
