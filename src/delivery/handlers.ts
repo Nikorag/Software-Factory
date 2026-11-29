@@ -31,6 +31,8 @@ export interface DeliveryDeps extends StageKitDeps {
   maxConflictResolutions?: () => number;
   timing?: Partial<DeliveryTiming>;
   now?: () => Date;
+  /** Called when the job's pull request exists (raised, or found again on a retry). Fire-and-forget; dedupes per PR URL downstream. */
+  onPrReady?: (job: typeof jobs.$inferSelect, prUrl: string) => void;
 }
 
 /** owner/name for gh: from config for managed clones, else from the checkout's origin remote. */
@@ -252,6 +254,7 @@ export function createDeliveryHandlers(d: DeliveryDeps) {
         markPosted(ctx.job.id, human);
       }
       d.db.update(jobs).set({ prUrl: pr.url }).where(eq(jobs.id, ctx.job.id)).run();
+      try { d.onPrReady?.(d.db.select().from(jobs).where(eq(jobs.id, ctx.job.id)).get() ?? ctx.job, pr.url); } catch { /* notifications never affect delivery */ }
       enqueueOutbox(d.db, ctx.job.id, p.issue.id, { kind: "link_pr", url: pr.url, title: `${p.issue.identifier}: ${p.issue.title}` }, `${ctx.job.id}:pr:link:${pr.number}`);
       enqueueOutbox(d.db, ctx.job.id, p.issue.id, { kind: "comment", body: `**Pull request raised:** ${pr.url}\n\nChecks run in a sandbox and passed; independent and final reviews approved.${human.length ? ` ${human.length} item(s) need human verification (listed on the PR).` : ""} It is **not auto-merged**: please review and merge it.` }, `${ctx.job.id}:pr:comment:${pr.number}`);
       return { kind: "ok", output: { url: pr.url, number: pr.number, reused: Boolean(existing) } };
