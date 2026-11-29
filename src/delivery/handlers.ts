@@ -6,7 +6,7 @@ import { artifacts, decisions, jobs, stageExecutions } from "../db/schema.js";
 import { createStageKit, type StageKitDeps } from "../app/stage-kit.js";
 import type { ProjectConfig } from "../config/schema.js";
 import type { Hosts } from "../host/index.js";
-import { GitHubError, type CheckInfo, type GitHubClient, type PrInfo } from "../github/client.js";
+import { clipText, GITHUB_BODY_MAX, GitHubError, type CheckInfo, type GitHubClient, type PrInfo } from "../github/client.js";
 import { enqueueOutbox } from "../linear/outbox.js";
 import { checkBranchProtection, createGhApi, parseRemote } from "../repo/inspect.js";
 import { git as realGit, GitError, type GitFn } from "../repo/git.js";
@@ -74,6 +74,19 @@ export function prSummary(o: { summary?: string | null; title: string; commits?:
   const title = o.title.trim();
   const line = [title ? `Implements: ${title}.` : "", subjects.length ? `Commits: ${subjects.join("; ")}.` : ""].filter(Boolean).join(" ");
   return line ? `## Summary\n${line}` : "";
+}
+
+/**
+ * The PR body within GitHub's 65,536-character cap (seen live: JAM-430's 74 KB completion report). The footer and the opening
+ * summary always survive; the human-verification list is capped next, and the completion report, the bulk of any body, takes
+ * the cut. The full report stays on the job page.
+ */
+export function fitPrBody(o: { summary: string; report: string; human: string; footer: string }, max = GITHUB_BODY_MAX): string {
+  const summary = clipText(o.summary, 4_000, (n) => `\n_…[${n} more characters omitted]_`);
+  const human = clipText(o.human, 12_000, (n) => `\n- _…[${n} more characters of items omitted: see the job page]_`);
+  const room = max - summary.length - human.length - o.footer.length;
+  const report = clipText(o.report, Math.max(2_000, room), (n) => `\n\n_…[Report truncated: ${n} more characters. The full completion report is on the job page in the factory dashboard.]_`);
+  return `${summary}${report}${human}${o.footer}`;
 }
 
 const FOOTER = (key: string, url: string) => `\n\n---\n**Raised by the Software Factory** for [${key}](${url}). It is **not** merged automatically: a human reviews and merges this PR.`;
@@ -235,7 +248,7 @@ export function createDeliveryHandlers(d: DeliveryDeps) {
         try { commits = (await git(p.cwd, ["log", "--format=%s", `${p.info.base}..HEAD`])).split("\n"); } catch { /* the title alone will do */ }
         const summary = prSummary({ summary: implSummary, title: p.issue.title, commits });
         const humanSection = human.length ? `\n\n${HUMAN_HEADING}\n${human.join("\n")}` : "";
-        pr = await gh.createPr(repo, { head: p.info.branch, base: project.defaultBranch, title: `${p.issue.identifier}: ${p.issue.title}`, body: `${summary ? `${summary}\n\n` : ""}${report || `Implements ${p.issue.identifier}.`}${humanSection}${FOOTER(p.issue.identifier, p.issue.url)}` });
+        pr = await gh.createPr(repo, { head: p.info.branch, base: project.defaultBranch, title: `${p.issue.identifier}: ${p.issue.title}`, body: fitPrBody({ summary: summary ? `${summary}\n\n` : "", report: report || `Implements ${p.issue.identifier}.`, human: humanSection, footer: FOOTER(p.issue.identifier, p.issue.url) }) });
         markPosted(ctx.job.id, human);
       }
       d.db.update(jobs).set({ prUrl: pr.url }).where(eq(jobs.id, ctx.job.id)).run();
