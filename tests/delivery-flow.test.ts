@@ -6,6 +6,7 @@ import { jobs, linearOutbox, stageExecutions, worktrees } from "../src/db/schema
 import { sandboxAvailable } from "../src/exec/sandbox.js";
 import { flushOutbox } from "../src/linear/outbox.js";
 import { GitHubError } from "../src/github/client.js";
+import { NotificationsConfig } from "../src/config/schema.js";
 import { defaults, tickTasks, untick, write } from "./helpers/impl-agent.js";
 import { recordDeferral } from "../src/implement/history.js";
 import { check } from "./helpers/fake-github.js";
@@ -88,6 +89,20 @@ describe.skipIf(!sandboxAvailable())("PR-only delivery: push, open the PR, watch
     const iface = src("src/github/client.ts").slice(src("src/github/client.ts").indexOf("export interface GitHubClient"), src("src/github/client.ts").indexOf("export class GitHubError"));
     expect(iface).not.toMatch(/merge/i);
     expect(readdirSync(join(process.cwd(), "src", "delivery"))).toEqual(["handlers.ts"]);
+  });
+
+  it("fires the PR-ready notification once per PR URL, even when the PR stage is retried", async () => {
+    const sent: { url: string; body: string }[] = [];
+    const channels = NotificationsConfig.parse({ channels: [{ id: "team", type: "slack", enabled: true }] }).channels;
+    const h = await harness({ timing: FAST, notify: { channels, fetch: async (url, i) => { sent.push({ url, body: i.body }); return { ok: true, status: 200 }; } } });
+    await until(h, () => stageOf(h) === "MERGING");
+    h.ctx.handle.db.update(jobs).set({ stage: "PULL_REQUEST_CREATION", status: "queued", notBefore: null }).where(eq(jobs.id, h.jobId)).run();
+    await until(h, () => stageOf(h) === "MERGING");
+    await sleep(20);
+    const prReady = sent.filter((s) => /PR ready/.test(s.body));
+    expect(prReady).toHaveLength(1);
+    expect(prReady[0]!.body).toContain(job(h).prUrl!);
+    expect(prReady[0]!.body).toContain(`/#/jobs/${h.jobId}`);
   });
 
   it("is idempotent: a retried PR stage reuses the open PR (and pushes new commits) instead of opening a second", async () => {

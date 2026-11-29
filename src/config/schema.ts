@@ -66,6 +66,34 @@ export const McpConfig = z.object({
 });
 export type McpConfig = z.infer<typeof McpConfig>;
 
+export const NOTIFY_EVENTS = ["needs_you", "pr_ready", "job_failed"] as const;
+export type NotifyEvent = (typeof NOTIFY_EVENTS)[number];
+/** Non-secret settings only. The Slack/webhook URL and the SMTP password live in the keychain (see src/notify/secrets.ts). */
+export const NotifyChannel = z.object({
+  id: z.string().regex(/^[a-z0-9][a-z0-9-]{0,39}$/, "a channel id is lowercase letters, numbers and hyphens"),
+  type: z.enum(["slack", "webhook", "email"]),
+  enabled: z.boolean().default(false),
+  events: z.object({ needs_you: z.boolean().default(true), pr_ready: z.boolean().default(true), job_failed: z.boolean().default(true) }).prefault({}),
+  // email only
+  smtp: z.object({
+    host: z.string().min(1), port: z.number().int().min(1).max(65535).default(587),
+    secure: z.boolean().default(false), // true = TLS from the first byte (port 465); false = STARTTLS
+    user: z.string().optional(),
+  }).optional(),
+  from: z.string().optional(),
+  to: z.array(z.string()).max(20).optional(),
+}).superRefine((c, ctx) => {
+  if (c.type === "email" && (!c.smtp || !c.from || !c.to?.length)) ctx.addIssue({ code: "custom", message: "an email channel needs smtp.host, from and to" });
+});
+export type NotifyChannel = z.infer<typeof NotifyChannel>;
+export const NotificationsConfig = z.object({
+  // Where the links in a message point. Default (empty): this machine's dashboard, http://127.0.0.1:<port>/, which only opens on this
+  // machine. Set it to an address you can reach from elsewhere (https, or http for localhost).
+  dashboardUrl: z.string().default("").refine((u) => u === "" || validHubUrl(u), { message: "dashboardUrl must be https (http only for localhost)" }),
+  channels: z.array(NotifyChannel).default([]),
+}).refine((n) => new Set(n.channels.map((c) => c.id)).size === n.channels.length, { message: "channel ids must be unique" });
+export type NotificationsConfig = z.infer<typeof NotificationsConfig>;
+
 export const FactoryConfig = z.object({
   dataDir: z.string().default("~/.software-factory"),
   server: z
@@ -91,6 +119,8 @@ export const FactoryConfig = z.object({
     // from `enabled`: reporting progress never grants remote control. Turn on with `factory hub remote-access on`.
     remoteAccess: z.boolean().default(false),
   }).prefault({}),
+  // Slack / webhook / email messages for "needs you", "PR ready" and "job failed". Nothing is sent until a channel is added and enabled.
+  notifications: NotificationsConfig.prefault({}),
   workflow: z.object({
     planning_mode: PlanningMode.default("haiku_prompt"),
     // How many times Claude may resolve merge conflicts with the target branch for one pull request before a human is asked.
