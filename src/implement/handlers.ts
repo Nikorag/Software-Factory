@@ -1,7 +1,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { and, desc, eq, inArray } from "drizzle-orm";
-import { artifacts, decisions, stageExecutions } from "../db/schema.js";
+import { artifacts, decisions, jobs, stageExecutions } from "../db/schema.js";
 import { createHash } from "node:crypto";
 import type { StageHandler, StageResult } from "../core/engine.js";
 import { runProjectCommand, SandboxUnavailable, type CommandKind, type CommandResult } from "../exec/commands.js";
@@ -18,6 +18,8 @@ import { latestPlan, planExcerpt, type StoredPlan } from "../planning/plan.js";
 import type { PlanningMode, ProjectConfig } from "../config/schema.js";
 import { createConflictHandler, DEFAULT_MAX_CONFLICT_RESOLUTIONS } from "./conflicts.js";
 import type { GitHubClient } from "../github/client.js";
+import { feedbackIdOf, listFeedback, replyOnThread } from "../core/feedback.js";
+import { repoSlug } from "../delivery/handlers.js";
 import { ClaudeReview, CodeReview, Converge, DirectResult, FailureSummary, FinalReview, ImplRemediation, ImplementResult, SecurityReview } from "./schemas.js";
 import { scanHistoryForSecrets } from "./secrets.js";
 import { findProtectedChanges } from "../agents/guard.js";
@@ -124,7 +126,7 @@ export function createImplementationHandlers(d: ImplDeps) {
   /** Latest blocking findings from the most recent stage that asked for remediation. */
   function latestFindings(jobId: string): unknown[] {
     const row = d.db.select().from(stageExecutions)
-      .where(and(eq(stageExecutions.jobId, jobId), eq(stageExecutions.outcome, "succeeded"), inArray(stageExecutions.stage, ["AUTOMATED_TESTING", "LOCAL_MODEL_REVIEW", "CLAUDE_REVIEW", "FINAL_VALIDATION", "CI_VALIDATION", "MERGE_VALIDATION", "MERGING"])))
+      .where(and(eq(stageExecutions.jobId, jobId), eq(stageExecutions.outcome, "succeeded"), inArray(stageExecutions.stage, ["AUTOMATED_TESTING", "LOCAL_MODEL_REVIEW", "CLAUDE_REVIEW", "FINAL_VALIDATION", "CI_VALIDATION", "MERGE_VALIDATION", "MERGING", "REVIEW_FEEDBACK"])))
       .orderBy(desc(stageExecutions.id)).limit(1).get();
     const f = ((row?.outputJson ? JSON.parse(row.outputJson) : {}) as { details?: { findings?: { severity: string }[] } }).details?.findings ?? [];
     return f.filter((x) => isBlocking(x.severity));
@@ -401,6 +403,24 @@ export function createImplementationHandlers(d: ImplDeps) {
     return { kind: "ok", output: { findings, head: at, deferred: t.deferred, settled: t.settled } };
   };
 
+  /** Post each question where the reviewer asked (their thread). Best-effort: the job stops for an answer either way. */
+  const askOnThreads = async (jobId: string, project: ProjectConfig, questions: { id: string; question: string }[]): Promise<void> => {
+    if (!d.github) return;
+    try {
+      const prUrl = d.db.select().from(jobs).where(eq(jobs.id, jobId)).get()?.prUrl;
+      const number = Number(/\/pull(?:-requests)?\/(\d+)/.exec(prUrl ?? "")?.[1]);
+      if (!number) return;
+      const repo = await repoSlug(project, git);
+      const gh = d.github(project);
+      const rows = listFeedback(d.db, jobId);
+      for (const q of questions) {
+        const fid = feedbackIdOf(q.id);
+        const row = fid === undefined ? undefined : rows.find((x) => x.id === fid);
+        if (row) await replyOnThread(gh, repo, number, row, `**Question before changing this:** ${q.question}\n\nThe Software Factory has stopped and nothing has been pushed. A maintainer can answer it in the factory's job page.`);
+      }
+    } catch { /* the question is also in the job's reason */ }
+  };
+
   const remediation: StageHandler = async (ctx) => {
     const p = await prepare(ctx.job);
     if (!p.ok) return p.stop;
@@ -428,6 +448,13 @@ export function createImplementationHandlers(d: ImplDeps) {
     await commitAll(p.cwd, `fix(${p.issue.identifier}): address review findings`, git);
     const leak = await secretStop(p.cwd, p.info.base);
     if (leak) return leak;
+    // Review feedback the agent cannot act on (ambiguous, or in conflict with another request or the ticket): ask on the thread and stop. Nothing is pushed.
+    const unclear = r.data!.unclear;
+    if (unclear.length) {
+      for (const u of unclear) record(ctx.job.id, "remediation.unclear", u.id, u.question);
+      await askOnThreads(ctx.job.id, project, unclear);
+      return { kind: "needs_attention", reason: `The implementer cannot act on ${unclear.map((u) => u.id).join(", ")} without an answer; nothing was pushed. The question${unclear.length === 1 ? " was" : "s were"} posted on the pull request.\n\n${unclear.map((u) => `- ${u.id}: ${u.question}`).join("\n")}\n\nAnswer here (or fix the conflict), then the job resumes.` };
+    }
     const after = await head(p.cwd);
     // Nothing changed and nothing was settled: another test-and-review cycle would see exactly the same thing. Retry this step,
     // which tells the implementer why (previousFailures), instead of spending a full fix cycle.

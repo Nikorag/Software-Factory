@@ -29,7 +29,7 @@ describe("happy path", () => {
     await engine(simulatedHandlers()).tick();
     const j = getJob(h.db, job.id)!;
     expect(j).toMatchObject({ stage: "COMPLETED", status: "done", leaseOwner: null });
-    expect(history(job.id)).toEqual(STAGES.slice(0, -1).map((s) => `${s}:succeeded`).filter((x) => !x.startsWith("SPECIFICATION_REMEDIATION") && !x.startsWith("REMEDIATION") && !x.startsWith("CONFLICT_RESOLUTION")));
+    expect(history(job.id)).toEqual(STAGES.slice(0, -1).map((s) => `${s}:succeeded`).filter((x) => !x.startsWith("SPECIFICATION_REMEDIATION") && !x.startsWith("REMEDIATION") && !x.startsWith("CONFLICT_RESOLUTION") && !x.startsWith("REVIEW_FEEDBACK")));
   });
   it("haiku_prompt mode goes from requirements straight to implementation: no Spec Kit stages run", async () => {
     const job = add();

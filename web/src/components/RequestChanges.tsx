@@ -64,7 +64,7 @@ export function RequestChanges({ jobId, feedback, open, github, locked, onSent }
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
                     <span className={cn("inline-flex items-center gap-1 font-medium", s.tone)}><s.Icon className={cn("size-3.5", f.status === "applying" && "anim animate-spin")} aria-hidden />{s.label}</span>
                     <span aria-hidden className="max-md:hidden">·</span>
-                    <span>{f.source === "github" ? `@${f.author} on the PR` : "from this page"}</span>
+                    <span>{f.source !== "dashboard" ? `@${f.author} on the PR` : "from this page"}</span>
                     {f.path ? <><span aria-hidden className="max-md:hidden">·</span><code className="break-all font-mono">{f.path}{f.line ? `:${f.line}` : ""}</code></> : null}
                     {f.at ? <><span aria-hidden className="max-md:hidden">·</span><span>{ago(f.at)}</span></> : null}
                     {url ? <a href={url} target="_blank" rel="noopener noreferrer" className="ml-auto inline-flex items-center gap-1 hover:underline max-md:min-h-11">comment<ExternalLink className="size-3" aria-hidden /></a> : null}

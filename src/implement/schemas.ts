@@ -34,6 +34,7 @@ export const ImplRemediation = z.object({
   accepted: z.array(z.string()).describe("ids of findings you fixed"),
   rejected: z.array(z.object({ id: z.string(), reason: z.string() })).describe("ids of findings you judged invalid, with evidence"),
   deferred: Deferred,
+  unclear: z.array(z.object({ id: z.string(), question: z.string() })).default([]).describe("ids of review-feedback findings you cannot act on (ambiguous, or in conflict with another request or the ticket), each with one specific question for the reviewer. Any entry stops the job to ask."),
   summary: z.string(),
 });
 

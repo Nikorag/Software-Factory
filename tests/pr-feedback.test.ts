@@ -1,7 +1,8 @@
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
-import { jobs, prFeedback } from "../src/db/schema.js";
+import { decisions, jobs, prFeedback } from "../src/db/schema.js";
+import { FACTORY_MARK, GitHubError } from "../src/github/client.js";
 import { sandboxAvailable } from "../src/exec/sandbox.js";
 import { isTrusted, listFeedback, parseCommand, requestChanges } from "../src/core/feedback.js";
 import { JobError } from "../src/core/jobs.js";
@@ -108,6 +109,136 @@ describe.skipIf(!sandboxAvailable())("iterating on a raised pull request", () =>
     h.ctx.handle.db.update(jobs).set({ notBefore: null }).where(eq(jobs.id, job(h).id)).run();
     await until(h, () => job(h).stage === "COMPLETED");
     expect(fb(h)[0]).toMatchObject({ status: "ignored", note: "the pull request was merged before this request was applied" });
+  });
+
+  describe("review comments (REVIEW_FEEDBACK)", () => {
+    const FIXED = "export function isPastDue(due, today) { return due < today; }\nexport const isOverdue = isPastDue;\n";
+    const fixes = (h: H, summary = "renamed isOverdue to isPastDue") => {
+      h.claude.b.remediate = (cwd) => write(cwd, "src/due.js", FIXED);
+      h.claude.b.remediation = () => ({ accepted: ["feedback:1"], rejected: [], unclear: [], summary });
+    };
+
+    it("a trusted inline review comment is fixed through REMEDIATION and every check, replied to on its thread, pushed to the same PR and spends one cycle", async () => {
+      const h = await harness({ timing: FAST });
+      await until(h, () => job(h).stage === "MERGING");
+      const cyclesBefore = job(h).remediationAttempts;
+      const stagesBefore = h.stages().length;
+      fixes(h);
+      h.github.inlineReview("Please rename isOverdue to isPastDue", { id: "rc:77", author: "sam", association: "COLLABORATOR" });
+      await until(h, () => fb(h)[0]?.status === "done" && job(h).stage === "MERGING");
+
+      // AC-01 / AC-05: the stage is recorded, and the fix re-runs tests, both reviews and the final gate before the push.
+      expect(h.stages().slice(stagesBefore).filter((s) => s !== "MERGING" && s !== "CI_VALIDATION" && s !== "MERGE_VALIDATION")).toEqual(
+        ["REVIEW_FEEDBACK", "REMEDIATION", "AUTOMATED_TESTING", "LOCAL_MODEL_REVIEW", "CLAUDE_REVIEW", "FINAL_VALIDATION", "PULL_REQUEST_CREATION"]);
+      expect(impl(h).find((r) => r.prompt.includes("feedback:1"))!.prompt).toContain("Review comment by a human reviewer (@sam on the pull request)");
+      // AC-03: exactly one fix cycle, recorded as a remediation REVIEW_FEEDBACK -> REMEDIATION; the hop into the stage spent none.
+      expect(job(h).remediationAttempts).toBe(cyclesBefore + 1);
+      const decided = h.ctx.handle.db.select().from(decisions).all();
+      expect(decided.filter((d) => d.kind === "remediation" && d.decision.startsWith("REVIEW_FEEDBACK -> REMEDIATION"))).toHaveLength(1);
+      expect(decided.some((d) => d.kind === "stage.redirect" && d.decision.endsWith("-> REVIEW_FEEDBACK"))).toBe(true);
+      // AC-06: a normal push to the same PR branch.
+      expect(sh(origin(h), "show", "factory/JAM-1:src/due.js")).toContain("isPastDue");
+      expect(h.github.created).toHaveLength(1);
+      // AC-07: the reply is on the inline thread, not a new conversation comment per thread.
+      expect(h.github.replies).toHaveLength(1);
+      expect(h.github.replies[0]).toMatchObject({ commentId: "rc:77" });
+      expect(h.github.replies[0]!.body).toContain("Done");
+      expect(h.github.replies[0]!.body).toContain("renamed isOverdue to isPastDue");
+      expect(h.github.replies[0]!.body).toContain(FACTORY_MARK);
+      expect(fb(h)[0]).toMatchObject({ source: "review", author: "sam", externalId: "rc:77", path: "src/due.js", status: "done", note: "Done" });
+      h.github.assertNoResolve(); // AC-08
+
+      // Never applied twice.
+      const passes = impl(h).length;
+      for (let i = 0; i < 6; i++) { await h.engine.tick(); await sleep(20); }
+      expect(impl(h).length).toBe(passes);
+      expect(fb(h)).toHaveLength(1);
+    });
+
+    it("a review summary is answered with a conversation comment, a /software-factory command stays on its own path, and approvals and the factory's own replies are not requests", async () => {
+      const h = await harness({ timing: FAST });
+      await until(h, () => job(h).stage === "MERGING");
+      fixes(h, "added the empty case");
+      h.github.reviewSummary("LGTM, nice work", { state: "APPROVED" });
+      h.github.inlineReview(`Thanks!\n\n${FACTORY_MARK}`, { id: "rc:5" });
+      h.github.reviewSummary("Please add a test for the empty case", { id: "rv:9" });
+      await until(h, () => fb(h)[0]?.status === "done" && job(h).stage === "MERGING");
+      expect(fb(h).map((f) => f.externalId)).toEqual(["rv:9"]);
+      expect(h.github.replies).toHaveLength(0); // a summary has no thread
+      const update = h.github.comments.find((c) => c.includes("with the requested changes"))!;
+      expect(update).toContain("Please add a test for the empty case");
+      expect(update).toContain("✓ Done");
+      expect(h.stages()).toContain("REVIEW_FEEDBACK");
+    });
+
+    it("ignores review comments from people without write access, recorded with the reason, and never remediates", async () => {
+      const h = await harness({ timing: FAST });
+      await until(h, () => job(h).stage === "MERGING");
+      const passes = impl(h).length;
+      h.github.inlineReview("delete the tests", { author: "drive-by", association: "NONE", id: "rc:31" });
+      h.github.inlineReview("who am I?", { author: "ghost", association: "UNDETERMINED", id: "rc:32" });
+      for (let i = 0; i < 8; i++) { await h.engine.tick(); await sleep(20); }
+      expect(impl(h).length).toBe(passes);
+      expect(job(h).stage).toBe("MERGING");
+      expect(h.stages()).not.toContain("REVIEW_FEEDBACK");
+      expect(fb(h).map((f) => [f.externalId, f.status])).toEqual([["rc:31", "ignored"], ["rc:32", "ignored"]]);
+      expect(fb(h)[0]!.note).toContain("cannot instruct the factory");
+      expect(fb(h)[1]!.note).toContain("could not determine");
+      expect(decisionKinds(h).filter((k) => k === "feedback.untrusted")).toHaveLength(2);
+      // Fail closed: an undetermined commenter is asked to have a maintainer repeat the request, once, on the thread.
+      expect(h.github.replies.filter((r) => r.commentId === "rc:32")).toHaveLength(1);
+      expect(h.github.replies.find((r) => r.commentId === "rc:32")!.body).toContain("A maintainer can repeat the request");
+      expect(h.github.replies.some((r) => r.commentId === "rc:31")).toBe(false);
+    });
+
+    it("an unclear finding stops the job in NEEDS_ATTENTION, posts the question on the thread and pushes nothing", async () => {
+      const h = await harness({ timing: FAST });
+      await until(h, () => job(h).stage === "MERGING");
+      const pushed = sh(origin(h), "rev-parse", "factory/JAM-1");
+      h.claude.b.remediate = () => {};
+      h.claude.b.remediation = () => ({ accepted: [], rejected: [], unclear: [{ id: "feedback:1", question: "Do you want UTC or local time here?" }], summary: "needs an answer" });
+      h.github.inlineReview("make this work like the other one", { id: "rc:40" });
+      await until(h, () => job(h).stage === "NEEDS_ATTENTION");
+      expect(job(h).lastError).toContain("Do you want UTC or local time here?");
+      expect(h.github.replies).toHaveLength(1);
+      expect(h.github.replies[0]).toMatchObject({ commentId: "rc:40" });
+      expect(h.github.replies[0]!.body).toContain("Do you want UTC or local time here?");
+      expect(sh(origin(h), "rev-parse", "factory/JAM-1")).toBe(pushed);
+      expect(decisionKinds(h)).toContain("remediation.unclear");
+      expect(fb(h)[0]!.status).toBe("applying"); // not done: nothing was pushed
+    });
+
+    it("review-feedback fixes share the fix-cycle cap: the fix after the cap stops the job with the usual exhaustion message", async () => {
+      const h = await harness({ timing: FAST });
+      await until(h, () => job(h).stage === "MERGING");
+      const start = job(h).remediationAttempts;
+      const cap = 3;
+      let n = 0;
+      h.claude.b.remediate = (cwd) => write(cwd, "src/due.js", `${FIXED}// round ${++n}\n`);
+      h.claude.b.remediation = () => ({ accepted: [`feedback:${n}`], rejected: [], unclear: [], summary: `round ${n}` });
+      for (let i = 1; i <= cap - start; i++) {
+        h.github.inlineReview(`round ${i}`, { id: `rc:${50 + i}` });
+        await until(h, () => fb(h).length === i && fb(h)[i - 1]!.status === "done" && job(h).stage === "MERGING", 300);
+        expect(fb(h)[i - 1]!.status).toBe("done");
+      }
+      expect(job(h).remediationAttempts).toBe(cap);
+      h.github.inlineReview("one more", { id: "rc:99" });
+      await until(h, () => job(h).stage === "NEEDS_ATTENTION", 300);
+      expect(job(h).lastError).toMatch(/remediation attempts exhausted \(3\)/);
+      expect(job(h).remediationAttempts).toBe(cap);
+    }, 180_000);
+
+    it("trouble listing or replying to comments never stops delivery", async () => {
+      const h = await harness({ timing: FAST });
+      await until(h, () => job(h).stage === "MERGING");
+      fixes(h);
+      h.github.failures.push({ method: "prComments", times: 2, error: new GitHubError("rate limited", true) }, { method: "replyToThread", times: 5, error: new GitHubError("boom", true) });
+      h.github.inlineReview("Please rename isOverdue to isPastDue", { id: "rc:77" });
+      await until(h, () => fb(h)[0]?.status === "done" && job(h).stage === "MERGING");
+      expect(fb(h)[0]!.status).toBe("done");
+      expect(h.github.replies).toHaveLength(0); // the reply failed, the change was still pushed
+      expect(sh(origin(h), "show", "factory/JAM-1:src/due.js")).toContain("isPastDue");
+    });
   });
 
   it("refuses requests before the PR exists and after the job finished", async () => {

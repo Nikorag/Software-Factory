@@ -37,6 +37,7 @@ export function stageBudgetSeconds(stage: StageName, i: BudgetInputs): number | 
     case "CLAUDE_REVIEW": return 20 * MIN + MARGIN;
     case "REMEDIATION": return 40 * MIN + MARGIN;
     case "CONFLICT_RESOLUTION": return 5 * MIN + 40 * MIN + MARGIN; // fetch + merge, then the implementer resolves the conflicting files
+    case "REVIEW_FEEDBACK": return 2 * MIN + MARGIN; // reads the PR's review comments; the fix itself runs in REMEDIATION
     case "FINAL_VALIDATION": return CHECKS * cmd + 25 * MIN + MARGIN; // checks + final review
     default: return undefined;
   }

@@ -114,7 +114,7 @@ export const prFeedback = sqliteTable(
   {
     id: integer("id").primaryKey({ autoIncrement: true }),
     jobId: text("job_id").notNull().references(() => jobs.id),
-    source: text("source", { enum: ["dashboard", "github"] }).notNull(),
+    source: text("source", { enum: ["dashboard", "github", "review"] }).notNull(), // review: a trusted reviewer's inline comment or review summary (REVIEW_FEEDBACK); github: a /software-factory command
     externalId: text("external_id"),
     author: text("author").notNull(),
     body: text("body").notNull(),

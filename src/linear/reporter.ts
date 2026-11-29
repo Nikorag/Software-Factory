@@ -17,7 +17,7 @@ export function statusForStage(stage: StageName, mode: PlanningMode = "speckit")
     case "SPECIFICATION_REMEDIATION": case "SPECIFICATION_VALIDATION":
       return "specificationReview";
     case "IMPLEMENTATION_PREPARATION": case "IMPLEMENTATION": case "AUTOMATED_TESTING": case "LOCAL_MODEL_REVIEW":
-    case "CLAUDE_REVIEW": case "REMEDIATION": case "CONFLICT_RESOLUTION": case "FINAL_VALIDATION":
+    case "CLAUDE_REVIEW": case "REMEDIATION": case "CONFLICT_RESOLUTION": case "REVIEW_FEEDBACK": case "FINAL_VALIDATION":
       return "inProgress";
     case "PULL_REQUEST_CREATION": case "CI_VALIDATION": case "MERGE_VALIDATION":
       return "readyForReview";

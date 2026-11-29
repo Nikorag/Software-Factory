@@ -27,6 +27,7 @@ export const NODES: PNode[] = [
   n("mr", "Merge readiness", "mergeable?", X(2), BY[2], "MERGE_VALIDATION", "Reports mergeability, review state and branch protection to Linear.", "Merge conflicts stop the job: the factory never rewrites history."),
   n("hm", "Awaiting your merge", "you merge it", X(3), BY[2], "MERGING", "The factory does not merge. It checks every 10 minutes until you merge or close the PR.", "Closed without merging: the job fails with that reason. After 14 days it asks for attention."),
   n("conf", "Resolve conflicts", "merge target in", 24, 440, "CONFLICT_RESOLUTION", "If the PR conflicts with its target branch, the target is merged into the branch and Claude resolves the conflicts, keeping the intended behaviour of both sides. Then everything is re-verified and the PR is updated (never force-pushed).", "A genuine ambiguity, a protected file, or too many attempts asks you, with the specific question.", true),
+  n("rfb", "Review feedback", "human review comments", 232, 440, "REVIEW_FEEDBACK", "Trusted reviewers' inline comments and review summaries on the PR are collected and sent to Fix findings. All checks and both independent reviews re-run before the update is pushed to the same PR (never forced). Each addressed thread gets a reply; the factory never resolves threads, approves or merges.", "A comment the agent cannot act on (unclear or conflicting) stops the job (Needs attention) and the question is posted on the thread. The fix uses one of the shared fix cycles.", true),
   n("done", "Complete", "Linear → Done", X(4), BY[2], "LINEAR_COMPLETION", "Comments in Linear, removes the finished worktree, and the issue moves to Done.", "Nothing further."),
 ];
 /** The profile's planning mode. `haiku_prompt` has no specification phase, so its chart has no Spec Kit steps at all. */
@@ -64,6 +65,8 @@ export const EDGES: PEdge[] = [
   loop("mr", "conf", "M482,552 V506 H98 V492", { t: "conflicts", x: 290, y: 498, a: "middle" }),
   loop("conf", "test", "M98,440 V390 H520 V364", { t: "re-verify", x: 250, y: 384, a: "middle" }),
   loop("ci", "fix", "M290,552 V516 H770 V468", { t: "CI failed", x: 530, y: 509, a: "middle" }),
+  loop("ci", "rfb", "M330,552 V492", { t: "review comments", x: 338, y: 524, a: "start" }),
+  loop("rfb", "fix", "M380,466 H696", { t: "uses a fix cycle", x: 538, y: 458, a: "middle" }),
 ];
 
 const SPEC_EDGE = new Set(["req>gen", "gen>srev", "srev>sval", "sval>prep", "srev>sfix", "sval>sfix", "sfix>sval"]);
@@ -101,7 +104,8 @@ export function deriveFlow(job: Job, executions: Execution[], invocations: Invoc
     if (e.finishedAt && e.startedAt) duration[id] = (duration[id] ?? 0) + (e.finishedAt - e.startedAt);
     if (e.outcome === "succeeded") state[id] = "done";
     if (NODE[id]!.fix && prev) {
-      if (id === "conf") { loopsUsed.add("mr>conf"); loopsUsed.add("conf>test"); } // detected at CI, merge readiness or while waiting: drawn from merge readiness
+      if (id === "rfb") { loopsUsed.add("ci>rfb"); loopsUsed.add("rfb>fix"); } // review comments are noticed while the PR waits: drawn from CI
+      else if (id === "conf") { loopsUsed.add("mr>conf"); loopsUsed.add("conf>test"); } // detected at CI, merge readiness or while waiting: drawn from merge readiness
       else { loopsUsed.add(`${prev}>${id}`); if (id === "fix") loopsUsed.add("fix>test"); else loopsUsed.add("sfix>sval"); if (id === "sfix" && prev === "srev") skipped.add("srev>sval"); }
     }
     prev = id;
@@ -126,7 +130,7 @@ export function stripStates(job: Job): NodeState[] {
   const held = ["BLOCKED", "FAILED", "CANCELLED", "PAUSED", "NEEDS_ATTENTION", "AWAITING_CONFIRMATION"].includes(job.stage);
   const at = held ? job.heldFromStage : job.stage;
   const node = at ? BY_STAGE[at] : undefined;
-  const anchor = node === "conf" ? "mr" : node === "fix" ? "test" : node === "sfix" ? "sval" : node ?? ""; // fix nodes are off the strip: show the square they route back to
+  const anchor = node === "conf" ? "mr" : node === "rfb" ? "ci" : node === "fix" ? "test" : node === "sfix" ? "sval" : node ?? ""; // fix nodes are off the strip: show the square they route back to
   const cur = strip.indexOf(anchor);
   if (job.stage === "COMPLETED" || job.status === "done") return strip.map(() => "done");
   return strip.map((_, i) => (cur < 0 ? "idle" : i < cur ? "done" : i > cur ? "idle" : held ? (job.stage === "PAUSED" || job.stage === "AWAITING_CONFIRMATION" ? "wait" : "fail") : job.status === "running" ? "run" : "wait"));

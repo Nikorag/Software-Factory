@@ -1,6 +1,7 @@
 import { and, asc, eq, inArray } from "drizzle-orm";
 import type { FactoryDb } from "../db/client.js";
 import { decisions, jobs, prFeedback } from "../db/schema.js";
+import { FACTORY_MARK, type GitHubClient } from "../github/client.js";
 import { getJob, JobError, retryJob, type JobRow } from "./jobs.js";
 
 /**
@@ -11,7 +12,7 @@ import { getJob, JobError, retryJob, type JobRow } from "./jobs.js";
  */
 
 export type FeedbackRow = typeof prFeedback.$inferSelect;
-export type FeedbackSource = "dashboard" | "github";
+export type FeedbackSource = "dashboard" | "github" | "review";
 
 /** The PR comment commands, at the very start of a comment (case-insensitive). */
 export const COMMANDS = ["/software-factory", "/factory"] as const;
@@ -28,7 +29,9 @@ export function parseCommand(body: string): string | null {
  * already push to the repository count: GitHub's author_association OWNER, MEMBER or COLLABORATOR.
  */
 const TRUSTED = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
-export const isTrusted = (association: string | undefined): boolean => TRUSTED.has((association ?? "").toUpperCase());
+/** What a host reports as the association when it cannot say whether a commenter has write access (Bitbucket without admin rights). Never trusted. */
+export const UNDETERMINED = "UNDETERMINED";
+export const isTrusted =(association: string | undefined): boolean => TRUSTED.has((association ?? "").toUpperCase());
 
 export const MAX_FEEDBACK = 8000;
 /** Stages that look for queued feedback, so a held job resumes into one of them to pick a request up. */
@@ -66,21 +69,38 @@ export const feedbackIdOf = (findingId: string): number | undefined => { const m
 
 /** A queued request as a remediation finding. Blocking, so REMEDIATION acts on it; the implementer may still decline, with a reason. */
 export function asFinding(f: FeedbackRow) {
-  const who = f.source === "github" ? `@${f.author} on the pull request` : "on the factory's job page";
+  const who = f.source !== "dashboard" ? `@${f.author} on the pull request` : "on the factory's job page";
+  const review = f.source === "review";
   return {
     id: feedbackFindingId(f.id), severity: "blocker", file: f.path ?? "-", line: f.line ?? null,
-    issue: `Change requested by a human reviewer (${who}):\n${f.body}`,
-    fix: "Make the change the reviewer asks for, keeping every check passing and the ticket's requirements met. If the request is unclear, unsafe, or would break the ticket, reject it and say why in one or two sentences: your reason is posted back to the reviewer.",
+    issue: `${review ? "Review comment" : "Change requested"} by a human reviewer (${who}):\n${f.body}`,
+    fix: review
+      ? "Make the change the reviewer asks for, keeping every check passing and the ticket's requirements met. If it is unsafe or would break the ticket, reject it and say why in one or two sentences: your reason is posted on the thread. If you cannot tell what is being asked, or it conflicts with another request or with the ticket, do NOT guess: list its id in `unclear` with one specific question for the reviewer, and the job will stop and ask."
+      : "Make the change the reviewer asks for, keeping every check passing and the ticket's requirements met. If the request is unclear, unsafe, or would break the ticket, reject it and say why in one or two sentences: your reason is posted back to the reviewer.",
   };
 }
 
 /** One quoted line per request, for PR comments. */
 export const quote = (f: Pick<FeedbackRow, "body" | "author" | "source">): string => {
   const first = f.body.split("\n").find((l) => l.trim()) ?? "";
-  return `> ${first.length > 140 ? `${first.slice(0, 140)}…` : first}${f.body.includes("\n") ? " …" : ""}\n> — ${f.source === "github" ? `@${f.author}` : "via the factory's job page"}`;
+  return `> ${first.length > 140 ? `${first.slice(0, 140)}…` : first}${f.body.includes("\n") ? " …" : ""}\n> — ${f.source !== "dashboard" ? `@${f.author}` : "via the factory's job page"}`;
 };
 
-const OPEN_PR = /\/pull\/\d+|\/pull-requests\/\d+/;
+/** Is this an inline review comment (it has a thread to reply on)? */
+export const isThreaded = (externalId: string | null | undefined): boolean => Boolean(externalId?.startsWith("rc:"));
+
+/**
+ * Answer a reviewer where they asked: on the inline thread, or as a conversation comment addressed to them (a review summary has no
+ * thread). Best-effort, so trouble posting never stops delivery. The factory only ever replies: it never resolves, dismisses, approves or merges.
+ */
+export async function replyOnThread(gh: GitHubClient, repo: string, number: number, f: Pick<FeedbackRow, "externalId" | "author">, body: string): Promise<void> {
+  try {
+    if (isThreaded(f.externalId)) await gh.replyToThread(repo, number, f.externalId!, `${body}\n\n${FACTORY_MARK}`);
+    else await gh.commentOnPr(repo, number, `@${f.author} ${body}\n\n${FACTORY_MARK}`);
+  } catch { /* the outcome is still recorded */ }
+}
+
+const OPEN_PR =/\/pull\/\d+|\/pull-requests\/\d+/;
 const CLOSED = new Set(["done", "cancelled"]);
 
 /**

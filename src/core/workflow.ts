@@ -10,6 +10,7 @@ const NEXT: Partial<Record<StageName, StageName>> = (() => {
   m.CLAUDE_REVIEW = "FINAL_VALIDATION";
   m.REMEDIATION = "AUTOMATED_TESTING"; // re-verify everything after a fix
   m.CONFLICT_RESOLUTION = "AUTOMATED_TESTING"; // a merge brings in new code: re-verify, then the normal push updates the PR
+  m.REVIEW_FEEDBACK = "REMEDIATION"; // review comments are fixed by REMEDIATION, then everything re-runs
   return m;
 })();
 
@@ -22,6 +23,7 @@ const REMEDIATE_TO: Partial<Record<StageName, StageName>> = {
   CLAUDE_REVIEW: "REMEDIATION",
   FINAL_VALIDATION: "REMEDIATION",
   CI_VALIDATION: "REMEDIATION",
+  REVIEW_FEEDBACK: "REMEDIATION", // spends a fix cycle: review-feedback fixes share the cap
 };
 
 /** The Spec Kit stages. Skipped entirely in `haiku_prompt` mode: the job goes from requirements straight to implementation. */
@@ -31,7 +33,7 @@ export const isSpecKitStage = (s: StageName): boolean => SPECKIT_ONLY.has(s);
 /** Stages with side effects on repositories, Linear or GitHub. Skipped (and recorded) in dry-run. */
 const MUTATING = new Set<StageName>([
   "SPECIFICATION_GENERATION", "SPECIFICATION_REMEDIATION", "IMPLEMENTATION_PREPARATION", "IMPLEMENTATION",
-  "REMEDIATION", "CONFLICT_RESOLUTION", "PULL_REQUEST_CREATION", "MERGING", "LINEAR_COMPLETION",
+  "REMEDIATION", "CONFLICT_RESOLUTION", "REVIEW_FEEDBACK", "PULL_REQUEST_CREATION", "MERGING", "LINEAR_COMPLETION",
 ]);
 
 /** The successor of a stage under the profile's planning mode (default: Spec Kit's full stage list, as before). */
