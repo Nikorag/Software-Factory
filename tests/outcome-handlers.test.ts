@@ -6,6 +6,7 @@ import type { StageContext } from "../src/core/engine.js";
 import { openDb } from "../src/db/client.js";
 import { decisions, jobs, projects } from "../src/db/schema.js";
 import { createDeliveryHandlers } from "../src/delivery/handlers.js";
+import { createConflictHandler } from "../src/implement/conflicts.js";
 import { outcomeReport } from "../src/service/outcomes.js";
 import { FakeGitHub } from "./helpers/fake-github.js";
 import { tmp } from "./helpers/git-fixture.js";
@@ -59,6 +60,21 @@ describe("delivery handlers record outcome data", () => {
     expect(s.kinds()).toContain("pr.closed");
     expect(s.kinds()).not.toContain("pr.merged");
     expect(outcomeReport(s.db).totals).toMatchObject({ merged: 0, closedUnmerged: 1, mergeRate: 0 });
+  });
+
+  it("CONFLICT_RESOLUTION records pr.closed when the PR was closed during conflict resolution, and still fails the job", async () => {
+    const s = setup();
+    await s.handlers.PULL_REQUEST_CREATION(s.ctx());
+    s.gh.humanCloses(1);
+    const project = { id: "p", host: "github", defaultBranch: "main", repository: "/x", github: { repo: "o/r" } };
+    const handler = createConflictHandler(
+      { db: s.db, git: async () => "", project: () => project, github: () => s.gh, maxResolutions: () => 3 } as never,
+      { prepare: async () => ({ ok: true, cwd: "/x", info: { branch: "factory/JAM-1" } }), record: () => undefined } as never,
+    );
+    expect(await handler(s.ctx())).toMatchObject({ kind: "fail" });
+    expect(s.kinds()).toContain("pr.closed");
+    expect(s.kinds()).not.toContain("pr.merged");
+    expect(outcomeReport(s.db).totals).toMatchObject({ closedUnmerged: 1 });
   });
 
   it("MERGE_VALIDATION records pr.closed when the PR was closed before the merge check", async () => {
