@@ -206,6 +206,8 @@ export const linearOutbox = sqliteTable(
     nextAttemptAt: ts("next_attempt_at"),
     createdAt: ts("created_at").notNull().default(now),
     doneAt: ts("done_at"),
+    // Set when the user clears a failed write-back on the Notifications screen. Display-only: flushOutbox never reads it.
+    dismissedAt: ts("dismissed_at"),
   },
   (t) => [uniqueIndex("linear_outbox_idem").on(t.idempotencyKey), index("linear_outbox_status_idx").on(t.status)],
 );

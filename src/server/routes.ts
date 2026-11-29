@@ -30,6 +30,7 @@ import { registerJiraRoutes } from "./jira-routes.js";
 import { registerProfileRoutes } from "./profile-routes.js";
 import { registerChatRoutes, type ChatRun } from "./chat.js";
 import { injectedLessons, registerLessonsRoutes } from "./lessons-routes.js";
+import { registerNotificationsRoutes } from "./notifications-routes.js";
 
 export interface ApiDeps {
   db: FactoryDb;
@@ -344,5 +345,6 @@ export function registerApiRoutes(app: FastifyInstance, d: ApiDeps, requireToken
   if (d.profiles) registerProfileRoutes(app, d.profiles, requireToken);
   registerChatRoutes(app, { db, dataDir: d.dataDir, chat: d.chat }, requireToken);
   registerLessonsRoutes(app, { db }, requireToken);
+  registerNotificationsRoutes(app, { db }, requireToken);
   if (d.settings && d.config) registerSettingsRoutes(app, { ...d.settings, db, config: d.config }, requireToken);
 }
