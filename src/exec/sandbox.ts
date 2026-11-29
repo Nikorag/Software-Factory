@@ -113,7 +113,8 @@ export function bwrapArgs(o: SandboxOptions, scratchDir: string): string[] {
     "--tmpfs", "/tmp", "--tmpfs", "/var/tmp",
     // Filesystem sockets (docker, ssh-agent, keyrings under /run) are not network: hide them. Installs keep /run for DNS (systemd-resolved
     // stub) so only the per-user dir is blanked and the docker socket is covered by /dev/null.
-    ...(o.network ? ["--tmpfs", "/run/user", "--ro-bind-try", "/dev/null", "/run/docker.sock"] : ["--tmpfs", "/run"]),
+    // (Only paths that exist: bwrap cannot create a mountpoint in the read-only root.)
+    ...(o.network ? [...(existsSync("/run/user") ? ["--tmpfs", "/run/user"] : []), ...(existsSync("/run/docker.sock") ? ["--ro-bind", "/dev/null", "/run/docker.sock"] : [])] : existsSync("/run") ? ["--tmpfs", "/run"] : []),
     "--tmpfs", home,
     ...readOk.flatMap((p) => bind("--ro-bind-try", p)),
     ...hide.flatMap((p) => ["--tmpfs", p]),

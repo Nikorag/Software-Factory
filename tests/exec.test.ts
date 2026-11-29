@@ -151,11 +151,20 @@ sb("sandboxed project commands (real sandbox: sandbox-exec on macOS, bubblewrap 
     expect(r.tail).toContain("cached");
     expect(r.ok).toBe(true);
   });
-  it.skipIf(process.platform !== "linux")("a Unix socket outside $HOME and /tmp (under /run) is unreachable from a check", async () => {
+  const runUser = process.getuid ? `/run/user/${process.getuid()}` : "";
+  it.skipIf(process.platform !== "linux" || !runUser || !existsSync(runUser))("a real Unix socket under /run/user is visible on the host but unreachable from a check and from an install", async () => {
     const w = world();
-    const r = await run(w, `ls /run/user /run/docker.sock 2>&1; echo done`);
-    expect(r.tail).toContain("done");
-    expect(r.tail).not.toMatch(/docker\.sock\n/);
+    const sock = join(runUser, `factory-sbx-${process.pid}.sock`);
+    const srv = createServer(); // a listening Unix socket stands in for an ssh-agent or keyring socket
+    await new Promise<void>((r) => srv.listen(sock, r));
+    try {
+      expect(existsSync(sock)).toBe(true);
+      for (const kind of ["test", "install"] as const) {
+        const r = await run(w, `test -S ${sock} && echo SOCKET-VISIBLE || echo SOCKET-HIDDEN`, { kind });
+        expect(r.tail).toContain("SOCKET-HIDDEN");
+        expect(r.tail).not.toContain("SOCKET-VISIBLE");
+      }
+    } finally { await new Promise((r) => srv.close(r)); rmSync(sock, { force: true }); }
   });
   it("gives commands a scrubbed environment (no tokens, no API keys)", async () => {
     const w = world();
@@ -274,7 +283,10 @@ describe("linux bubblewrap argv (pure: runs on any host)", () => {
     expect(idx(bwrapArgs({ ...base, network: false }, "/prof"), "--tmpfs", "/run")).toBeGreaterThan(idx(bwrapArgs({ ...base, network: false }, "/prof"), "--ro-bind", "/", "/"));
     const inst = bwrapArgs({ ...base, network: true }, "/prof");
     expect(idx(inst, "--tmpfs", "/run/user")).toBeGreaterThanOrEqual(0);
-    expect(idx(inst, "--ro-bind-try", "/dev/null", "/run/docker.sock")).toBeGreaterThanOrEqual(0);
+    expect(inst).not.toContain("--unshare-net"); // installs share the host network, including its loopback (documented)
+    // each mask only when the path exists (bwrap cannot create mountpoints in the read-only root)
+    expect(idx(inst, "--tmpfs", "/run/user") >= 0).toBe(existsSync("/run/user"));
+    expect(idx(inst, "--ro-bind", "/dev/null", "/run/docker.sock") >= 0).toBe(existsSync("/run/docker.sock"));
   });
   it("lets only installs write package-manager caches, as writable binds", () => {
     const test = bwrapArgs({ ...base, network: false }, "/prof");
