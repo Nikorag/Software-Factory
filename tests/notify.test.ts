@@ -44,12 +44,21 @@ describe("keychain naming", () => {
     expect(notifySecretSource({ id: "ops-hook", type: "webhook" }, "home").keychainAccount).toBe("webhook:ops-hook");
     expect(notifySecretSource({ id: "mail", type: "email" }, "home").keychainAccount).toBe("smtp:mail");
   });
-  it("saves through the injected runner, and the secret never appears in the serialized config", () => {
-    const run = vi.fn(() => "");
+  it("stores the value only as the keychain -w argument; config and error output never contain it", async () => {
+    let stored = "";
+    const run = vi.fn((_f: string, args: string[]) => { if (args[0] === "add-generic-password") stored = args[args.indexOf("-w") + 1]!; return stored; });
     saveNotifySecret({ id: "team", type: "slack" }, SECRET_URL, "work", { run });
     expect(run).toHaveBeenCalledWith("/usr/bin/security", expect.arrayContaining(["-s", "software-factory-notify-work", "-a", "slack:team"]));
+    const call = run.mock.calls[0]![1];
+    expect(call.filter((a) => a.includes("SUPERSECRETTOKEN"))).toEqual([SECRET_URL]);
+    expect(call[call.indexOf("-w") + 1]).toBe(SECRET_URL);
     const cfg = FactoryConfig.parse({ notifications: { channels: [{ id: "team", type: "slack", enabled: true }] } });
     expect(JSON.stringify(cfg)).not.toContain("SUPERSECRETTOKEN");
+    // a failing send using the value read back from the "keychain": logs carry no part of it
+    const s = setup(cfg.notifications, { secret: () => stored, fetch: async (url) => { throw new Error(`ECONNREFUSED ${url}`); } });
+    await s.n.notify("job_failed", job, { dedupe: "FAILED" });
+    expect(s.warn).toHaveBeenCalled();
+    expect(JSON.stringify(s.warn.mock.calls)).not.toMatch(/SUPERSECRETTOKEN|hooks\.slack/);
   });
 });
 
@@ -132,6 +141,22 @@ describe("dedupe", () => {
     expect(s.sent).toHaveLength(3);
     await s.n.notify("pr_ready", job, { dedupe: "https://x/pull/2" });
     expect(s.sent).toHaveLength(4);
+  });
+  it("a job that needs a person notifies once, even across different hold stages", async () => {
+    const s = setup(chan());
+    observeStage(s.n, job, "BLOCKED");
+    observeStage(s.n, job, "NEEDS_ATTENTION");
+    await new Promise((r) => setTimeout(r, 20));
+    expect(s.sent).toHaveLength(1);
+  });
+  it("returns to the caller before any keychain lookup or network work", async () => {
+    const secret = vi.fn(() => SECRET_URL);
+    const s = setup(chan(), { secret });
+    observeStage(s.n, job, "FAILED");
+    expect(secret).not.toHaveBeenCalled(); // the engine is inside a DB transaction here
+    await new Promise((r) => setTimeout(r, 20));
+    expect(secret).toHaveBeenCalledTimes(1);
+    expect(s.sent).toHaveLength(1);
   });
   it("maps engine stages to events", async () => {
     const s = setup(chan());

@@ -56,7 +56,7 @@ notifications:
 | `pr_ready` | the pull request is raised (once per PR URL) |
 | `job_failed` | the job fails |
 
-Each job and stage (or PR URL) notifies a channel at most once. Delivery is best-effort: a failing channel is retried a couple of times, logged without its secret, and never blocks the engine or the other channels. A message holds only the ticket key, the job title, a one-line reason (first line of the error or question, at most 140 characters), the event name, and links to the job in the dashboard and to the PR. No diffs, logs, agent output or paths.
+A job sends at most one `needs_you` and one `job_failed` per channel (whichever hold stage it stops in), and `pr_ready` once per PR URL. Delivery is best-effort: a failing channel is retried a couple of times, logged without its secret, and never blocks the engine or the other channels. A message holds only the ticket key, the job title, a one-line reason (first line of the error or question, at most 140 characters), the event name, and links to the job in the dashboard and to the PR. No diffs, logs, agent output or paths.
 
 **Secrets** are never written to `factory.yaml`. They live in the profile's keychain service `software-factory-notify-<profile>` (`default` for the default profile), one account per channel, or in an environment variable `FACTORY_NOTIFY_<ID>` (the id upper-cased, hyphens as underscores):
 

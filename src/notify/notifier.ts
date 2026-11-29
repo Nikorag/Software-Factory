@@ -95,6 +95,7 @@ export function createNotifier(d: NotifierDeps) {
       if (seen.has(key)) return;
       seen.add(key);
       const m = buildMessage(event, job, { reason: o.reason, jobUrl: jobLink(cfg, d.port(), job.id) });
+      await new Promise<void>((r) => setImmediate(r)); // the engine calls us inside its DB transaction: keychain and network work must happen after it returns
       await Promise.all(targets.map((c) => send(c, m)));
     } catch (e) {
       d.logger.warn({ err: redact(e instanceof Error ? e.message : "failed", []) }, "notification failed");
@@ -112,6 +113,6 @@ export function composeObservers<O extends { onStage: (...a: never[]) => void }>
 const NEEDS_YOU =new Set(["BLOCKED", "NEEDS_ATTENTION", "AWAITING_CONFIRMATION"]);
 /** Maps an engine stage change to an event (or none). Fire-and-forget: the engine's observer is synchronous. */
 export function observeStage(n: Notifier, job: NotifyJob, stage: string, reason?: string): void {
-  if (NEEDS_YOU.has(stage)) void n.notify("needs_you", job, { dedupe: stage, reason });
+  if (NEEDS_YOU.has(stage)) void n.notify("needs_you", job, { dedupe: "needs_you", reason }); // once per job, whichever hold stage it stops in
   else if (stage === "FAILED") void n.notify("job_failed", job, { dedupe: stage, reason });
 }
