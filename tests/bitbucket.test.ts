@@ -137,6 +137,20 @@ describe("Bitbucket review comments", () => {
     expect(bb.calls.filter((c) => c.path.includes("/comments")).length).toBeGreaterThan(1); // followed `next`
   });
 
+  it("a reply that carries no inline object still points at its thread's root (rc:), also for a reply to a reply", async () => {
+    bb.commentList = [
+      comment(1, "{u-1}", "sam", "rename this", { inline: { path: "src/a.ts", to: 7 } }),
+      comment(2, "{u-2}", "kim", "UTC", { parent: { id: 1 } }),
+      comment(3, "{u-1}", "sam", "thanks", { parent: { id: 2 } }),
+      comment(4, "{u-1}", "sam", "a general thread", {}),
+      comment(5, "{u-2}", "kim", "re: general", { parent: { id: 4 } }),
+    ];
+    const list = await client().prComments("acme/widgets", 1);
+    expect(list.find((c) => c.id === "ic:2")!.parent).toBe("rc:1");
+    expect(list.find((c) => c.id === "ic:3")!.parent).toBe("rc:1");
+    expect(list.find((c) => c.id === "ic:5")!.parent).toBe("ic:4");
+  });
+
   it("trust: write and admin are collaborators; read or no access is not; an unreadable permissions API is UNDETERMINED (fail closed)", async () => {
     bb.permissions.set("{u-1}", "write"); bb.permissions.set("{u-2}", "admin"); bb.permissions.set("{u-3}", "read");
     bb.commentList = [comment(1, "{u-1}", "sam", "a"), comment(2, "{u-2}", "kim", "b"), comment(3, "{u-3}", "lee", "c"), comment(4, "{u-4}", "pat", "d"), comment(5, "{u-1}", "sam", "e")];

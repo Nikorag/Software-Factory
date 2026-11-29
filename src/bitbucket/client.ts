@@ -133,6 +133,14 @@ export function createBitbucketClient(o: BitbucketClientOptions): BitbucketClien
         const next = typeof j.next === "string" ? j.next : "";
         path = next.startsWith(base) ? next.slice(base.length) : undefined;
       }
+      // A reply may carry no `inline` of its own: name its parent (and walk up a reply to a reply) by what the parent actually is, so an
+      // answer on an inline thread always points at the thread's root (`rc:`).
+      const byNum = new Map(out.map((c) => [c.id.slice(3), c]));
+      for (const c of out) {
+        let p = c.parent ? byNum.get(c.parent.slice(3)) : undefined;
+        for (let i = 0; p?.parent && byNum.has(p.parent.slice(3)) && i < 20; i++) p = byNum.get(p.parent.slice(3));
+        if (p) c.parent = p.id;
+      }
       const access = new Map<string, Promise<string>>();
       const associationOf = (uuid: string): Promise<string> => {
         if (!uuid) return Promise.resolve("UNDETERMINED");
