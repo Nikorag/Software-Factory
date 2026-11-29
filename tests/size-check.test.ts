@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { sandboxAvailable } from "../src/exec/sandbox.js";
 import { decisions } from "../src/db/schema.js";
+import { loadConfig } from "../src/config/load.js";
+import { upsertProject } from "../src/config/store.js";
+import { fixtureConfigDir } from "./helpers/config.js";
 import { FactoryConfig, ProjectConfig } from "../src/config/schema.js";
 import { ImplementationPlan } from "../src/planning/plan.js";
 import { decisionKinds, harness, impl, job, type H } from "./helpers/impl-harness.js";
@@ -25,6 +28,15 @@ describe("size check configuration", () => {
     }
     expect(() => FactoryConfig.parse({ workflow: { size_check: "huge" } })).toThrow();
     expect(() => ProjectConfig.parse({ id: "p", name: "P", repository: "/x/p", overrides: { sizeCheck: "small" } })).toThrow();
+  });
+  it("a project save that omits sizeCheck (the editor has no field for it) keeps the stored value; an explicit value replaces it", () => {
+    const dir = fixtureConfigDir();
+    const proj = { id: "keep", name: "Keep", github: { repo: "me/keep" } };
+    const sizeOf = (c: ReturnType<typeof loadConfig>) => c.projects.projects.find((p) => p.id === "keep")!.overrides?.sizeCheck;
+    upsertProject({ ...proj, overrides: { sizeCheck: "off" } }, dir);
+    expect(sizeOf(upsertProject({ ...proj, overrides: { maxImplementationPasses: 4 } }, dir))).toBe("off");
+    expect(sizeOf(loadConfig(dir))).toBe("off");
+    expect(sizeOf(upsertProject({ ...proj, overrides: { sizeCheck: "medium" } }, dir))).toBe("medium");
   });
   it("parses a plan without sizing fields, and treats an unrecognised size as unknown", () => {
     const p = ImplementationPlan.parse(base);
