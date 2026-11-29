@@ -56,6 +56,21 @@ export function classify(e: unknown): GitHubError {
   return new GitHubError(msg.replace(/gh[pousr]_[A-Za-z0-9]+/g, "[REDACTED]").slice(0, 500), transient);
 }
 
+/** GitHub rejects PR and comment bodies over 65,536 characters; stay clear of it (also the unit, UTF-16, is not exactly theirs). */
+export const GITHUB_BODY_MAX = 60_000;
+
+/** Cuts `text` to at most `max` characters at a line boundary, ending with `note(omitted)`. Returns it unchanged when it fits. */
+export function clipText(text: string, max: number, note: (omitted: number) => string): string {
+  if (text.length <= max) return text;
+  const room = Math.max(0, max - note(text.length).length);
+  const cut = text.lastIndexOf("\n", room);
+  const kept = text.slice(0, cut > room / 2 ? cut : room);
+  return `${kept}${note(text.length - kept.length)}`;
+}
+
+/** The global guard for anything the factory writes to GitHub as a body: it never reaches the API over the limit. */
+export const clampGithubBody = (body: string): string => clipText(body, GITHUB_BODY_MAX, (n) => `\n\n_…[truncated by the Software Factory: ${n} more characters. The full text is on the job page.]_`);
+
 /** `gh` as a specific account (its token goes only into the child's environment). */
 export function createGhClient(opts: { account?: string; run?: GhExec } = {}): GitHubClient {
   const run = opts.run ?? defaultExec;
@@ -75,7 +90,7 @@ export function createGhClient(opts: { account?: string; run?: GhExec } = {}): G
       const { join } = await import("node:path");
       const dir = mkdtempSync(join(tmpdir(), "factory-pr-"));
       const bodyFile = join(dir, "body.md");
-      writeFileSync(bodyFile, o.body, { mode: 0o600 });
+      writeFileSync(bodyFile, clampGithubBody(o.body), { mode: 0o600 });
       let url: string;
       try {
         url = (await gh(["pr", "create", "--repo", repo, "--head", o.head, "--base", o.base, "--title", o.title, "--body-file", bodyFile])).trim().split("\n").at(-1)!;
@@ -106,7 +121,7 @@ export function createGhClient(opts: { account?: string; run?: GhExec } = {}): G
         return out.length > 6000 ? `…${out.slice(-6000)}` : out;
       } catch { return ""; }
     },
-    async commentOnPr(repo, number, body) { await gh(["pr", "comment", String(number), "--repo", repo, "--body", body]); },
+    async commentOnPr(repo, number, body) { await gh(["pr", "comment", String(number), "--repo", repo, "--body", clampGithubBody(body)]); },
     async prComments(repo, number) {
       // --paginate with a per-item --jq prints one JSON object per line across every page.
       const lines = async (path: string, jq: string) => (await gh(["api", "--paginate", path, "--jq", `.[] | ${jq}`])).split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l) as Record<string, unknown>);

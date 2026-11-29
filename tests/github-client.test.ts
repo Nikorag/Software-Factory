@@ -51,6 +51,22 @@ describe("createGhClient (argument building and parsing; verified field names fr
     expect(create.args.join(" ")).not.toContain("SECRET-LOOKING BODY");
     expect(create.body).toContain("$(subshell)");
   });
+  it("never sends GitHub a body over its 65,536-character cap: createPr and commentOnPr clamp it and say so", async () => {
+    const sent: string[] = [];
+    const run: GhExec = async (args) => {
+      if (args[1] === "create") { sent.push(readFileSync(args[args.indexOf("--body-file") + 1]!, "utf8")); return "https://github.com/o/r/pull/5\n"; }
+      if (args[1] === "comment") { sent.push(args[args.indexOf("--body") + 1]!); return ""; }
+      return JSON.stringify(pr());
+    };
+    const huge = "line of the report\n".repeat(10_000); // 190,000 characters
+    const c = createGhClient({ run });
+    await c.createPr("o/r", { head: "h", base: "main", title: "t", body: huge });
+    await c.commentOnPr("o/r", 5, huge);
+    await c.commentOnPr("o/r", 5, "short comment");
+    expect(sent).toHaveLength(3);
+    for (const b of sent.slice(0, 2)) { expect(b.length).toBeLessThanOrEqual(60_000); expect(b).toContain("truncated by the Software Factory"); }
+    expect(sent[2]).toBe("short comment");
+  });
   it("createPr is idempotent: 'already exists' (GitHub created it despite an earlier error, seen live) returns that PR", async () => {
     const run: GhExec = async (args) => {
       if (args[1] === "create") throw Object.assign(new Error("exit 1"), { stderr: 'a pull request for branch "factory/x" into branch "main" already exists:\nhttps://github.com/o/r/pull/113' });
