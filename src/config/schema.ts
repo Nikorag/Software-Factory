@@ -259,6 +259,23 @@ export type ProjectOverrides = z.infer<typeof ProjectOverrides>;
 /** Field definitions shared by projects.yaml and a repository's `.software-factory.yml` (see src/config/repo-file.ts). */
 export const ProjectId = z.string().regex(/^[a-z0-9][a-z0-9-]*$/);
 export const ProjectCommands = z.object({ install: z.string().optional(), build: z.string().optional(), test: z.string().optional(), lint: z.string().optional(), typecheck: z.string().optional(), visual: z.string().optional() });
+/**
+ * Opt-in visual evidence (docs/integrations.md, ADR 0019): the factory starts the project's app in the sandbox and runs the project's own
+ * capture command against it, once on the base branch and once on the change. Loopback only; the factory has no browser of its own.
+ * All four fields are needed together. `url` is the app's address (http://127.0.0.1:<port> or http://localhost:<port>, no path), `routes` are
+ * paths on it. Lengths follow `commands`.
+ */
+export const MAX_VISUAL_ROUTES = 10;
+const portOf = (u: string): number => Number(/:(\d+)/.exec(u)?.[1] ?? 0);
+export const VisualUrl = z.string().max(100).refine((u) => /^http:\/\/(127\.0\.0\.1|localhost):\d{1,5}\/?$/.test(u) && portOf(u) >= 1 && portOf(u) <= 65535, "must be http://127.0.0.1:<port> or http://localhost:<port> (loopback only, with a port, no path)");
+export const VisualRoute = z.string().min(1).max(200).refine((r) => r.startsWith("/") && !r.startsWith("//") && !r.includes("\\") && !/[\s\u0000-\u001f]/.test(r) && !r.split(/[/?#]/).includes(".."), "must be a relative path starting with `/`, without `..`, spaces or backslashes");
+export const VisualCapture = z.object({
+  start: z.string().min(1).max(500), // starts the app (long-lived); the factory stops its whole process group afterwards
+  url: VisualUrl,
+  routes: z.array(VisualRoute).min(1).max(MAX_VISUAL_ROUTES).refine((l) => new Set(l).size === l.length, "a route is listed twice"),
+  capture: z.string().min(1).max(500), // writes one PNG per route into $SF_VISUAL_OUT (see docs/integrations.md)
+});
+export type VisualCapture = z.infer<typeof VisualCapture>;
 export const ProjectGithub = z.object({
   account: z.string().optional(),
   // owner/name. If `repository` is omitted the factory clones this into <dataDir>/projects/<id> and owns that clone.
@@ -301,6 +318,8 @@ export const ProjectConfig = z.object({
   // Skills (SKILL.md files) appended to every agent run's system prompt for this project; they replace profile skills of the same name. Owned by projects.yaml; the repo file's skills are kept apart in `repoSkills`.
   skills: z.array(SkillRef).max(MAX_SKILLS).default([]),
   commands: ProjectCommands.default({}),
+  // Opt-in before/after screenshots in the PR evidence. Absent = nothing changes. Needs allowLoopback (otherwise the evidence says it did not run).
+  visualCapture: VisualCapture.optional(),
   // Runtime only (never written to projects.yaml): why this project's `.software-factory.yml` was not applied. See src/config/repo-file.ts.
   repoFileError: z.string().optional(),
   // Runtime only: the skills `.software-factory.yml` sets, with their bodies read from the committed default branch. Never written to projects.yaml.

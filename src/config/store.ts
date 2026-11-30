@@ -6,7 +6,7 @@ import { z } from "zod";
 import { BUNDLED_CONFIG_DIR, ConfigError, homeConfigDir, loadConfig } from "./load.js";
 import { carryRepoFiles } from "./repo-file.js";
 import { SkillRefInput, validateSkills } from "./skills.js";
-import { MAX_SKILLS, BUILTIN_TRACKER_IDS, GatePoint, GithubIssuesConfig, JIRA_LABEL_KEYS, JIRA_STATUS_KEYS, KIND_NAME, McpServer, McpServerName, ProjectInput, ReviewerRoute, InstanceId, PluginInstanceConfig, TrackerId, TrackerKind, ProjectOverrides, type LoadedConfig } from "./schema.js";
+import { MAX_SKILLS, BUILTIN_TRACKER_IDS, GatePoint, VisualCapture, GithubIssuesConfig, JIRA_LABEL_KEYS, JIRA_STATUS_KEYS, KIND_NAME, McpServer, McpServerName, ProjectInput, ReviewerRoute, InstanceId, PluginInstanceConfig, TrackerId, TrackerKind, ProjectOverrides, type LoadedConfig } from "./schema.js";
 
 const FILES = ["factory.yaml", "linear.yaml", "models.yaml", "workflows.yaml", "projects.yaml"];
 /** Files that describe tracker connections: every validation copy needs them, or a project naming one would look unknown. */
@@ -43,6 +43,7 @@ export const ProjectSettings = z.object({
   gates: z.array(GatePoint).max(10).optional(), // human gates (confirm or ask for changes); absent keeps what projects.yaml has
   skills: z.array(SkillRefInput).max(MAX_SKILLS).optional(), // SKILL.md files for this project's agents; absent keeps what projects.yaml has, [] clears
   commands: z.object({ install: z.string().max(500).optional(), build: z.string().max(500).optional(), test: z.string().max(500).optional(), lint: z.string().max(500).optional(), typecheck: z.string().max(500).optional(), visual: z.string().max(500).optional() }).default({}),
+  visualCapture: VisualCapture.optional(), // opt-in before/after screenshots (needs allowLoopback); absent keeps what projects.yaml has
 });
 export type ProjectSettings = z.infer<typeof ProjectSettings>;
 
@@ -88,10 +89,10 @@ export function upsertProject(input: unknown, dir = seedHomeConfig()): LoadedCon
   if (isSeq(list)) list.flow = false; // an empty `projects: []` is flow style: a project list should read as a normal block list
   const at = list.items.findIndex((x) => x.toJSON().id === p.id);
   // Fields the form does not edit survive a save: an absent value keeps what the file already has.
-  const before = at >= 0 ? (list.items[at]!.toJSON() as { allowLoopback?: boolean; agentBashAllow?: string[]; agentBashAny?: boolean; gates?: string[]; skills?: { name: string; path: string }[]; overrides?: { sizeCheck?: string } }) : {};
+  const before = at >= 0 ? (list.items[at]!.toJSON() as { allowLoopback?: boolean; agentBashAllow?: string[]; agentBashAny?: boolean; gates?: string[]; skills?: { name: string; path: string }[]; overrides?: { sizeCheck?: string }; visualCapture?: unknown }) : {};
   const skills = p.skills ? validateSkills(p.skills) : before.skills; // new skills are checked now; untouched ones are left as they are
   const keep = { allowLoopback: p.allowLoopback ?? before.allowLoopback, agentBashAny: p.agentBashAny ?? before.agentBashAny, agentBashAllow: p.agentBashAllow ?? before.agentBashAllow, gates: p.gates ?? before.gates };
-  const node = doc.createNode(clean({ ...p, specKit: p.specKit === false ? false : undefined, allowLoopback: keep.allowLoopback || undefined, agentBashAllow: keep.agentBashAllow, agentBashAny: keep.agentBashAny || undefined, gates: keep.gates?.length ? [...new Set(keep.gates)] : undefined, skills: skills?.length ? skills : undefined, linear: p.linear && clean(p.linear), host: p.host === "bitbucket" ? "bitbucket" : undefined, github: clean(p.github), bitbucket: clean(p.bitbucket), commands: clean(p.commands), overrides: deepClean({ ...p.overrides, sizeCheck: p.overrides?.sizeCheck ?? before.overrides?.sizeCheck }) })); // sizeCheck has no field in the editor: a save without it keeps the stored value
+  const node = doc.createNode(clean({ ...p, specKit: p.specKit === false ? false : undefined, allowLoopback: keep.allowLoopback || undefined, agentBashAllow: keep.agentBashAllow, agentBashAny: keep.agentBashAny || undefined, gates: keep.gates?.length ? [...new Set(keep.gates)] : undefined, skills: skills?.length ? skills : undefined, linear: p.linear && clean(p.linear), host: p.host === "bitbucket" ? "bitbucket" : undefined, github: clean(p.github), bitbucket: clean(p.bitbucket), commands: clean(p.commands), visualCapture: p.visualCapture ?? before.visualCapture, overrides: deepClean({ ...p.overrides, sizeCheck: p.overrides?.sizeCheck ?? before.overrides?.sizeCheck }) })); // sizeCheck has no field in the editor: a save without it keeps the stored value
   (node as YAMLMap).flow = false;
   const i = list.items.findIndex((x) => x.toJSON().id === p.id);
   if (i >= 0) list.set(i, node); else list.add(node);

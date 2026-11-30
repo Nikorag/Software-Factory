@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { and, desc, eq, inArray } from "drizzle-orm";
 import { artifacts, decisions, jobs, stageExecutions } from "../db/schema.js";
@@ -6,6 +6,8 @@ import { createHash } from "node:crypto";
 import type { StageHandler, StageResult } from "../core/engine.js";
 import { runProjectCommand, SandboxUnavailable, type CommandKind, type CommandResult } from "../exec/commands.js";
 import { writeExecWrapper } from "../exec/factory-exec.js";
+import { captureVisual as realCaptureVisual, visualSection, type VisualEvidence } from "../exec/visual.js";
+import { evidenceBranch, manifestPath, type EvidenceManifest } from "../repo/evidence.js";
 import { ensureDependencies } from "../exec/deps.js";
 import { git as realGit } from "../repo/git.js";
 import { createStageKit, type StageKitDeps } from "../app/stage-kit.js";
@@ -42,6 +44,8 @@ export interface ImplDeps extends StageKitDeps {
   agentBashAny?: (projectId: string) => boolean; // project opt-in to general Bash for the restricted implementer (changes the prompt only; the policy is applied by the runner)
   settings: { protectedPaths: string[]; commandTimeoutSeconds: number; sandbox: { required: boolean; readAllow?: string[]; writeAllow?: string[] } };
   runCommand?: typeof runProjectCommand; // injectable for tests
+  /** Opt-in before/after screenshots (projects with `visualCapture` only); injectable for tests. */
+  captureVisual?: typeof realCaptureVisual;
 }
 
 const MIN = 60_000;
@@ -499,6 +503,47 @@ export function createImplementationHandlers(d: ImplDeps) {
     return { kind: "ok", output: { accepted: r.data!.accepted, rejected, deferred, refused, summary: r.data!.summary, head: after, changed: after !== before } };
   };
 
+  /**
+   * Opt-in visual evidence. Projects without `visualCapture` get nothing (no process, no branch, no report section). A failure is part of the
+   * evidence (FAILED), never a stop: the PR is still opened. Screenshots stay in the job directory; delivery pushes them to their own branch.
+   */
+  async function visualEvidence(ctx: Parameters<StageHandler>[0], project: ProjectConfig, p: Extract<Awaited<ReturnType<typeof prepare>>, { ok: true }>): Promise<{ evidence: VisualEvidence; linkBase?: string; branch?: string } | undefined> {
+    const cfg = project.visualCapture;
+    if (!cfg) return undefined;
+    const skipped = (reason: string): { evidence: VisualEvidence } => ({ evidence: { status: "skipped", reason, routes: [], failures: [], files: [] } });
+    let slug: string | undefined;
+    if (project.allowLoopback) {
+      if (project.host !== "github") return skipped("screenshots are linked from a GitHub branch, and this project is not hosted on GitHub. Nothing was started.");
+      try { slug = await repoSlug(project, git); } catch (e) { return skipped(`the GitHub repository could not be determined (${(e as Error).message}). Nothing was started.`); }
+    }
+    const dir = join(jobDir(ctx.job.id), "visual");
+    rmSync(dir, { recursive: true, force: true }); // a repeat of this stage starts clean
+    try {
+      const evidence = await (d.captureVisual ?? realCaptureVisual)({
+        config: cfg, allowLoopback: project.allowLoopback, repo: project.repository, baseRef: p.info.base, jobWorktree: p.cwd, dir, profileDir: join(jobDir(ctx.job.id), "profiles"),
+        sandbox: d.settings.sandbox, timeoutMs: d.settings.commandTimeoutSeconds * 1000, signal: ctx.signal,
+      }, {
+        git,
+        install: project.commands.install ? async (wt) => exec({
+          kind: "install", command: project.commands.install!, worktree: wt, timeoutMs: d.settings.commandTimeoutSeconds * 1000, signal: ctx.signal,
+          logFile: join(d.dataDir, "logs", "commands", ctx.job.id, `${Date.now()}-visual-install.log`), profileDir: join(jobDir(ctx.job.id), "profiles"),
+          sandbox: { ...d.settings.sandbox, gitCommonDir: await commonDir(wt), loopback: false },
+        }) : undefined,
+      });
+      record(ctx.job.id, "visual.capture", evidence.status === "ok" ? `captured ${evidence.routes.length} route(s), before and after` : evidence.status === "skipped" ? "visual capture did not run" : "visual capture FAILED", evidence.status === "skipped" ? evidence.reason : evidence.failures.map((f) => `${f.side}/${f.phase}: ${f.message}`).join("\n"));
+      if (!slug || evidence.files.length === 0) return { evidence };
+      const branch = evidenceBranch(p.issue.identifier);
+      mkdirSync(dirname(manifestPath(jobDir(ctx.job.id))), { recursive: true });
+      writeFileSync(manifestPath(jobDir(ctx.job.id)), JSON.stringify({ branch, files: evidence.files } satisfies EvidenceManifest));
+      return { evidence, linkBase: `https://github.com/${slug}/blob/${branch}`, branch };
+    } catch (e) {
+      if (e instanceof SandboxUnavailable) throw e; // handled like every other command: the stage stops for a person
+      const message = `visual capture could not run: ${(e as Error).message}`;
+      record(ctx.job.id, "visual.capture", "visual capture FAILED", message);
+      return { evidence: { status: "failed", routes: [], failures: [{ side: "before", phase: "start", message, tail: "" }], files: [] } };
+    }
+  }
+
   const finalValidation: StageHandler = async (ctx) => {
     if (ctx.dryRun) return { kind: "ok", output: { dryRun: true, note: "no implementation exists in a dry run" } };
     const p = await prepare(ctx.job);
@@ -561,7 +606,9 @@ export function createImplementationHandlers(d: ImplDeps) {
       findings.splice(0, findings.length, ...t.findings);
       deferred.push(...t.deferred);
       if (findings.length === 0) {
-        const report = buildReport({ key: p.issue.identifier, title: p.issue.title, url: p.issue.url, branch: p.info.branch, base: p.info.base, stat: diff.stat, results, criteria: review.criteria, rejected, remediations: d.db.select().from(decisions).where(and(eq(decisions.jobId, ctx.job.id), eq(decisions.kind, "remediation"))).all().length, commits: await git(p.cwd, ["log", "--format=%h %s", `${p.info.base}..HEAD`]) });
+        let visual: Awaited<ReturnType<typeof visualEvidence>>;
+        try { visual = await visualEvidence(ctx, project, p); } catch (e) { const s = sandboxStop(e); if (s) return s; throw e; }
+        const report = buildReport({ visual, key: p.issue.identifier, title: p.issue.title, url: p.issue.url, branch: p.info.branch, base: p.info.base, stat: diff.stat, results, criteria: review.criteria, rejected, remediations: d.db.select().from(decisions).where(and(eq(decisions.jobId, ctx.job.id), eq(decisions.kind, "remediation"))).all().length, commits: await git(p.cwd, ["log", "--format=%h %s", `${p.info.base}..HEAD`]) });
         const file = join(d.dataDir, "reports", `${ctx.job.id}.md`);
         mkdirSync(dirname(file), { recursive: true });
         writeFileSync(file, report);
@@ -594,6 +641,8 @@ export function createImplementationHandlers(d: ImplDeps) {
 export interface ReportInput {
   key: string; title: string; url: string; branch: string; base: string; stat: string; commits: string; remediations: number; rejected: string[];
   results: CommandResult[]; criteria: { id: string; met: boolean; evidence: string }[];
+  /** Opt-in visual evidence (projects with `visualCapture`); absent leaves the report exactly as it was. */
+  visual?: { evidence: VisualEvidence; linkBase?: string; branch?: string };
 }
 
 /** The evidence a human (or a PR description) needs to trust this change. */
@@ -602,6 +651,7 @@ export function buildReport(r: ReportInput): string {
     `# ${r.key}: ${r.title}`, `Ticket: ${r.url}`, `Branch: \`${r.branch}\` (base \`${r.base}\`), remediation cycles: ${r.remediations}`, "",
     "## Checks (re-run at final validation, sandboxed)", ...r.results.map((x) => `- ${x.ok ? "PASS" : "FAIL"} \`${x.kind}\` (\`${x.command}\`, ${Math.round(x.durationMs / 1000)}s)`), "",
     "## Acceptance criteria", ...r.criteria.map((c) => `- ${c.met ? "MET" : "UNMET"} ${c.id}: ${c.evidence}`), "",
+    ...(r.visual ? visualSection(r.visual.evidence, r.visual) : []), // before the bulk (diff stat, commits): that is what the PR body's length cap cuts first
     "## Changes", "```", r.stat.trim(), "```", "", "## Commits", "```", r.commits.trim(), "```", "",
     ...(r.rejected.length ? ["## Review findings the implementer rejected (with reasons)", ...r.rejected.map((x) => `- ${x}`), ""] : []),
   ].join("\n");

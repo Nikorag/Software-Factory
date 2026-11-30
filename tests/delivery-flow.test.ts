@@ -1,8 +1,8 @@
-import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
-import { jobs, linearOutbox, stageExecutions, worktrees } from "../src/db/schema.js";
+import { artifacts, jobs, linearOutbox, stageExecutions, worktrees } from "../src/db/schema.js";
 import { sandboxAvailable } from "../src/exec/sandbox.js";
 import { flushOutbox } from "../src/linear/outbox.js";
 import { GitHubError } from "../src/github/client.js";
@@ -376,6 +376,73 @@ describe.skipIf(!sandboxAvailable())("dry run", () => {
     expect(h.github.calls).toEqual([]);
     expect(sh(origin(h), "branch", "--list", "factory/JAM-1")).toBe("");
     expect(h.ctx.handle.db.select().from(worktrees).get()!.state).toBe("active");
+  });
+});
+
+describe.skipIf(!sandboxAvailable())("visual evidence in the PR (injected capture and push doubles, no browser)", () => {
+  const visualCapture = { start: "pnpm dev", url: "http://127.0.0.1:4173", routes: ["/"], capture: "node cap.mjs" };
+  const okEvidence = { status: "ok" as const, failures: [], routes: [{ route: "/", before: "before-01-root.png", after: "after-01-root.png" }], files: [{ name: "before-01-root.png", path: "/x/b.png" }, { name: "after-01-root.png", path: "/x/a.png" }] };
+
+  it("projects without the opt-in start nothing, push no extra branch and get a body without the section", async () => {
+    let captured = 0, pushedEvidence = 0;
+    const h = await harness({ timing: FAST, captureVisual: async () => { captured++; throw new Error("must not run"); }, pushEvidence: async () => { pushedEvidence++; return { pushed: true }; } });
+    await until(h, () => stageOf(h) === "MERGING");
+    expect([captured, pushedEvidence]).toEqual([0, 0]);
+    expect(h.github.created[0]!.body).not.toMatch(/Visual evidence|raw=true/);
+    expect(sh(origin(h), "branch", "--list", "factory/*").split("\n").map((l) => l.trim())).toEqual(["factory/JAM-1"]);
+  });
+
+  it("links the screenshots from the evidence branch, which is pushed separately from the change branch", async () => {
+    const pushes: { branch: string; files: string[] }[] = [];
+    const h = await harness({ timing: FAST, project: { visualCapture, allowLoopback: true }, captureVisual: async () => okEvidence, pushEvidence: async (o) => { pushes.push({ branch: o.branch, files: o.files.map((f) => f.name) }); return { pushed: true }; } });
+    await until(h, () => stageOf(h) === "MERGING");
+    expect(pushes).toEqual([{ branch: "factory/evidence/JAM-1", files: ["before-01-root.png", "after-01-root.png"] }]);
+    const body = h.github.created[0]!.body;
+    expect(body).toContain("Status: **PASS**");
+    expect(body).toContain("https://github.com/Nikorag/todo/blob/factory/evidence/JAM-1/before-01-root.png?raw=true");
+    expect(body).toContain("https://github.com/Nikorag/todo/blob/factory/evidence/JAM-1/after-01-root.png?raw=true");
+    expect(body).not.toMatch(/data:image|base64/);
+    expect(sh(origin(h), "ls-tree", "-r", "--name-only", "factory/JAM-1")).not.toMatch(/\.png/); // nothing committed to the change branch
+  });
+
+  it("shows a start failure as FAILED with the log tail and still opens the PR", async () => {
+    const failed = { status: "failed" as const, routes: [{ route: "/" }], files: [], failures: [{ side: "before" as const, phase: "start" as const, message: "the start command exited before the app answered", tail: "Error: EADDRINUSE 4173" }] };
+    let pushedEvidence = 0;
+    const h = await harness({ timing: FAST, project: { visualCapture, allowLoopback: true }, captureVisual: async () => failed, pushEvidence: async () => { pushedEvidence++; return { pushed: true }; } });
+    await until(h, () => stageOf(h) === "MERGING");
+    expect(h.github.created).toHaveLength(1);
+    const body = h.github.created[0]!.body;
+    expect(body).toContain("Status: **FAILED**"); expect(body).toContain("EADDRINUSE 4173"); expect(body).not.toMatch(/Status: \*\*PASS/);
+    expect(pushedEvidence).toBe(0);
+    expect(decisionKinds(h)).toContain("visual.capture");
+  });
+
+  it("a screenshot push that fails is noted in the body as FAILED to attach, and the PR is still opened", async () => {
+    const h = await harness({ timing: FAST, project: { visualCapture, allowLoopback: true }, captureVisual: async () => okEvidence, pushEvidence: async () => { throw new Error("remote hung up"); } });
+    await until(h, () => stageOf(h) === "MERGING");
+    expect(h.github.created[0]!.body).toMatch(/FAILED to attach[\s\S]*remote hung up/);
+  });
+
+  it("the FAILED-to-attach notice survives a completion report larger than the body cap", async () => {
+    const hh: { h?: H } = {};
+    // The push double inflates the stored completion report (delivery reads it right after the push attempt), then fails.
+    const h = await harness({ timing: FAST, project: { visualCapture, allowLoopback: true }, captureVisual: async () => okEvidence, pushEvidence: async () => {
+      const r = hh.h!.ctx.handle.db.select().from(artifacts).where(eq(artifacts.kind, "completion-report")).all().at(-1)!;
+      writeFileSync(r.path, `${readFileSync(r.path, "utf8")}\n${"x\n".repeat(80_000)}`);
+      throw new Error("remote hung up");
+    } });
+    hh.h = h;
+    await until(h, () => stageOf(h) === "MERGING");
+    const body = h.github.created[0]!.body;
+    expect(body.length).toBeLessThanOrEqual(60_000);
+    expect(body).toMatch(/Report truncated/);
+    expect(body).toMatch(/FAILED to attach[\s\S]*remote hung up/);
+  });
+
+  it("without allowLoopback the real capture does not run and the evidence says why", async () => {
+    const h = await harness({ timing: FAST, project: { visualCapture } });
+    await until(h, () => stageOf(h) === "MERGING");
+    expect(h.github.created[0]!.body).toMatch(/NOT RUN[\s\S]*allowLoopback/);
   });
 });
 

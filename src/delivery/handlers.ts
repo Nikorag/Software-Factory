@@ -1,4 +1,6 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { pushEvidenceBranch, manifestPath, type EvidenceManifest } from "../repo/evidence.js";
 import { createHash } from "node:crypto";
 import { and, asc, desc, eq, gt } from "drizzle-orm";
 import type { StageHandler, StageResult } from "../core/engine.js";
@@ -28,6 +30,8 @@ export interface DeliveryDeps extends StageKitDeps {
   /** Per-project host (GitHub or Bitbucket): repo slug, git credentials and branch protection. Absent = GitHub (as before). */
   hosts?: Hosts;
   push?: typeof pushBranch;
+  /** Pushes the visual-evidence screenshots to their own branch (injectable for tests). */
+  pushEvidence?: typeof pushEvidenceBranch;
   /** Automatic merge-conflict resolutions allowed per job (live), see `workflow.max_conflict_resolutions`. */
   maxConflictResolutions?: () => number;
   timing?: Partial<DeliveryTiming>;
@@ -84,12 +88,13 @@ export function prSummary(o: { summary?: string | null; title: string; commits?:
  * summary always survive; the human-verification list is capped next, and the completion report, the bulk of any body, takes
  * the cut. The full report stays on the job page.
  */
-export function fitPrBody(o: { summary: string; report: string; human: string; footer: string }, max = GITHUB_BODY_MAX): string {
+export function fitPrBody(o: { summary: string; report: string; human: string; footer: string; /** A warning that must never be cut (reserved before the report is clipped), shown right after the summary. */ notice?: string }, max = GITHUB_BODY_MAX): string {
   const summary = clipText(o.summary, 4_000, (n) => `\n_…[${n} more characters omitted]_`);
   const human = clipText(o.human, 12_000, (n) => `\n- _…[${n} more characters of items omitted: see the job page]_`);
-  const room = max - summary.length - human.length - o.footer.length;
+  const notice = clipText(o.notice ?? "", 2_000, (n) => `\n_…[${n} more characters omitted]_`);
+  const room = max - summary.length - notice.length - human.length - o.footer.length;
   const report = clipText(o.report, Math.max(2_000, room), (n) => `\n\n_…[Report truncated: ${n} more characters. The full completion report is on the job page in the factory dashboard.]_`);
-  return `${summary}${report}${human}${o.footer}`;
+  return `${summary}${notice}${report}${human}${o.footer}`;
 }
 
 const FOOTER = (key: string, url: string) => `\n\n---\n**Raised by the Software Factory** for [${key}](${url}). It is **not** merged automatically: a human reviews and merges this PR.`;
@@ -283,6 +288,29 @@ export function createDeliveryHandlers(d: DeliveryDeps) {
   };
 
   /**
+   * Screenshots captured at final validation (projects with `visualCapture`) go to their own factory/evidence/<KEY> branch through the same safe
+   * push, never onto the change branch. Without a manifest nothing happens. A failed push never blocks the PR: it adds a plain note to the report.
+   */
+  const pushVisualEvidence = async (jobId: string, project: ProjectConfig): Promise<string> => {
+    const file = manifestPath(join(d.dataDir, "jobs", jobId));
+    if (!existsSync(file)) return "";
+    let m: EvidenceManifest;
+    try { m = JSON.parse(readFileSync(file, "utf8")) as EvidenceManifest; } catch { return ""; }
+    try {
+      const r = await (d.pushEvidence ?? pushEvidenceBranch)({
+        repo: project.repository, scratch: join(d.dataDir, "jobs", jobId, "visual", "evidence-wt"), branch: m.branch, files: m.files, defaultBranch: project.defaultBranch,
+        account: project.github.account, env: d.hosts && project.host === "bitbucket" ? await d.hosts.gitAuth(project) : undefined, git,
+      });
+      record(jobId, "visual.pushed", r.pushed ? `pushed ${m.files.length} screenshot(s) to ${m.branch}` : `${m.branch} already has these screenshots`);
+      return "";
+    } catch (e) {
+      const why = (e instanceof GitError || e instanceof PushRejected ? e.message : (e as Error).message).replace(/AUTHORIZATION: basic \S+/gi, "AUTHORIZATION: [REDACTED]").slice(0, 400);
+      record(jobId, "visual.push-failed", `screenshots were not pushed to ${m.branch}`, why);
+      return `\n\n> **Visual evidence: FAILED to attach.** The screenshots could not be pushed to \`${m.branch}\`, so the links in the Visual evidence section do not work:${why}\n`;
+    }
+  };
+
+  /**
    * REVIEW_FEEDBACK: reviewers' comments (queued by feedbackHop as `applying`) become blocking findings and the job remediates through
    * REMEDIATION. This hop spends a fix cycle against the shared cap; REMEDIATION then goes on to AUTOMATED_TESTING, both reviews and
    * FINAL_VALIDATION, so everything re-runs before the (non-forced) push to the same PR.
@@ -302,6 +330,7 @@ export function createDeliveryHandlers(d: DeliveryDeps) {
       const gh = d.github(project);
       if ((await git(p.cwd, ["status", "--porcelain"])).length) return { kind: "needs_attention", reason: "refusing to push: the worktree has uncommitted changes" };
       await push(p.cwd, p.info.branch, { defaultBranch: project.defaultBranch, account: project.github.account, env: d.hosts && project.host === "bitbucket" ? await d.hosts.gitAuth(project) : undefined, git });
+      const attachNotice = await pushVisualEvidence(ctx.job.id, project);
       const reportRow = d.db.select().from(artifacts).where(and(eq(artifacts.jobId, ctx.job.id), eq(artifacts.kind, "completion-report"))).orderBy(asc(artifacts.id)).all().at(-1);
       let report = "";
       try { report = reportRow ? readFileSync(reportRow.path, "utf8") : ""; } catch { /* the PR is still worth raising */ }
@@ -341,7 +370,7 @@ export function createDeliveryHandlers(d: DeliveryDeps) {
         try { commits = (await git(p.cwd, ["log", "--format=%s", `${p.info.base}..HEAD`])).split("\n"); } catch { /* the title alone will do */ }
         const summary = prSummary({ summary: implSummary, title: p.issue.title, commits });
         const humanSection = human.length ? `\n\n${HUMAN_HEADING}\n${human.join("\n")}` : "";
-        pr = await gh.createPr(repo, { head: p.info.branch, base: project.defaultBranch, title: `${p.issue.identifier}: ${p.issue.title}`, body: fitPrBody({ summary: summary ? `${summary}\n\n` : "", report: report || `Implements ${p.issue.identifier}.`, human: humanSection, footer: FOOTER(p.issue.identifier, p.issue.url) }) });
+        pr = await gh.createPr(repo, { head: p.info.branch, base: project.defaultBranch, title: `${p.issue.identifier}: ${p.issue.title}`, body: fitPrBody({ summary: summary ? `${summary}\n\n` : "", report: report || `Implements ${p.issue.identifier}.`, human: humanSection, notice: attachNotice ? `${attachNotice.trim()}\n\n` : "", footer: FOOTER(p.issue.identifier, p.issue.url) }) });
         markPosted(ctx.job.id, human);
         recordPrCreated(d.db, ctx.job.id, pr); // time-to-PR is measured to this
       }
