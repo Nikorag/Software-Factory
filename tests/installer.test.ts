@@ -8,8 +8,8 @@ const INSTALL = join(process.cwd(), "install.sh");
 type Tool = string; // a tool name; its value is the stub's shell body
 const stub = (dir: string, name: string, body = "exit 0") => { const f = join(dir, name); writeFileSync(f, `#!/bin/sh\n${body}\n`); chmodSync(f, 0o755); };
 
-/** Runs `install.sh --check` with only the stubbed tools on PATH, in a throwaway HOME, so we see exactly what it says and that it changes nothing. */
-function check(tools: Record<Tool, string | true>) {
+/** Runs `install.sh --check` (or the given args) with only the stubbed tools on PATH, in a throwaway HOME, so we see exactly what it says and that it changes nothing. */
+function check(tools: Record<Tool, string | true>, args = ["--check"]) {
   const bin = tmp(), home = tmp();
   for (const [n, body] of Object.entries(tools)) stub(bin, n, body === true ? "exit 0" : body);
   // System tools via symlinks to a fixed list, so a real system-wide bwrap (Linux CI) is never found unless stubbed.
@@ -17,7 +17,7 @@ function check(tools: Record<Tool, string | true>) {
   for (const n of ["sed", "sort", "tail", "head", "grep", "cat", "tr", "env", "dirname", "basename", "mkdir", "uname", "ls", "printf"]) {
     for (const d of ["/usr/bin", "/bin"]) if (existsSync(join(d, n)) && !existsSync(join(sys, n))) symlinkSync(join(d, n), join(sys, n));
   }
-  const r = spawnSync("/bin/bash", [INSTALL, "--check"], { env: { PATH: `${bin}:${sys}`, HOME: home, FACTORY_HOME: join(home, "fh"), FACTORY_REF: "main" }, encoding: "utf8" });
+  const r = spawnSync("/bin/bash", [INSTALL, ...args], { env: { PATH: `${bin}:${sys}`, HOME: home, FACTORY_HOME: join(home, "fh"), FACTORY_REF: "main" }, encoding: "utf8" });
   return { out: `${r.stdout}${r.stderr}`.replace(/\x1b\[[0-9;]*m/g, ""), code: r.status, home, touched: readdirSync(home) };
 }
 const GOOD = {
@@ -70,6 +70,13 @@ describe.skipIf(process.platform !== "darwin")("install.sh preflight", () => {
     expect(signedOut.code).toBe(0);
     expect(signedOut.out).toContain("! GitHub CLI is installed but not signed in (needed for GitHub projects)");
     expect(signedOut.out).toContain("all requirements are in place");
+  });
+  it("rejects an unknown option (a typo of --dry-run must not run a real install)", () => {
+    const r = check(GOOD, ["--dryrun"]);
+    expect(r.code).toBe(1);
+    expect(r.out).toContain("unknown option: --dryrun");
+    expect(r.out).not.toContain("checking your machine");
+    expect(r.touched).toEqual([]);
   });
 });
 
