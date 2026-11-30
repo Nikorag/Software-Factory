@@ -29,10 +29,11 @@ export async function auditTeam(client: LinearClient, config: LinearConfig, team
   const states = (await client.workflowStates(team.id)).map((s) => s.name);
   const labels = (await client.labels(team.id)).map((l) => l.name);
   const has = (list: string[], n: string) => list.some((x) => x.toLowerCase() === n.toLowerCase());
+  const missing = (list: string[], n: string, required: boolean) => (required || n.trim() !== "") && !has(list, n); // a blank optional name means "not used"
   const statuses = (Object.keys(config.statuses) as StatusKey[])
-    .filter((k) => !has(states, config.statuses[k])).map((k) => ({ key: k, name: config.statuses[k], required: REQUIRED_STATUSES.includes(k) }));
+    .filter((k) => missing(states, config.statuses[k], REQUIRED_STATUSES.includes(k))).map((k) => ({ key: k, name: config.statuses[k], required: REQUIRED_STATUSES.includes(k) }));
   const lbls = (Object.keys(config.labels) as LabelKey[])
-    .filter((k) => !has(labels, config.labels[k])).map((k) => ({ key: k, name: config.labels[k], required: REQUIRED_LABELS.includes(k) }));
+    .filter((k) => missing(labels, config.labels[k], REQUIRED_LABELS.includes(k))).map((k) => ({ key: k, name: config.labels[k], required: REQUIRED_LABELS.includes(k) }));
   return {
     team: { key: team.key, name: team.name }, statuses, labels: lbls,
     existingStatuses: states, existingLabels: labels.filter((l) => /^factory/i.test(l) || labels.length <= 30),

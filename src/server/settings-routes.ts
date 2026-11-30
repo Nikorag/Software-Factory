@@ -105,8 +105,8 @@ export function registerSettingsRoutes(app: FastifyInstance, d: SettingsDeps, re
     } catch (e) { return reply.code(400).send({ error: (e as Error).message }); }
   });
 
-  /** Creates only what is missing (never edits or deletes). */
-  app.post<{ Params: { team: string }; Querystring: { tracker?: string } }>("/api/setup/linear/:team/create", { preHandler: requireToken }, async (req, reply) => {
+  /** Creates only what is missing (never edits or deletes): the required items, and the optional ones too if `includeOptional` is true. */
+  app.post<{ Params: { team: string }; Querystring: { tracker?: string }; Body: { includeOptional?: unknown } | undefined }>("/api/setup/linear/:team/create", { preHandler: requireToken }, async (req, reply) => {
     const tid = req.query.tracker ?? d.config.factory.tracker;
     const conn = d.config.connections[tid];
     if (!conn) return reply.code(404).send({ error: `no tracker connection ${tid}` });
@@ -115,7 +115,7 @@ export function registerSettingsRoutes(app: FastifyInstance, d: SettingsDeps, re
       const client = d.linear(tid);
       const team = (await client.teams()).find((t) => t.key === req.params.team);
       if (!team) return reply.code(404).send({ error: `no Linear team ${req.params.team}` });
-      const r = await applySetup(client, trackerNames(d.config, tid), team, {});
+      const r = await applySetup(client, trackerNames(d.config, tid), team, { includeOptional: req.body?.includeOptional === true });
       return { ok: r.failed.length === 0, created: r.created, failed: r.failed };
     } catch (e) { return reply.code(400).send({ error: (e as Error).message }); }
   });

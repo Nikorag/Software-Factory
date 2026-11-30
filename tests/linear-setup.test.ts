@@ -28,6 +28,13 @@ describe("planSetup", () => {
     expect(plan).toHaveLength(4 + 2 + 3 + 4);
     expect(plan.map((a) => a.name)).toEqual(expect.arrayContaining(["factory:autonomous", "factory:bugfix", "Changes requested"]));
   });
+  it("skips an optional status or label whose name is blank (not used)", async () => {
+    const unused = LinearConfig.parse({ statuses: { merging: "" }, labels: { bugfix: " " } });
+    const plan = planSetup(await auditTeam(jam(), unused, team), { includeOptional: true });
+    expect(plan).toHaveLength(4 + 2 + 2 + 3);
+    expect(plan.map((a) => a.key)).not.toEqual(expect.arrayContaining(["merging"]));
+    expect(plan.map((a) => a.key)).not.toEqual(expect.arrayContaining(["bugfix"]));
+  });
   it("gives sensible Linear state types: pickup is unstarted, working states started, done completed", async () => {
     const types = Object.fromEntries(planSetup(await auditTeam(jam(), cfg, team), { includeOptional: true }).flatMap((a) => (a.kind === "status" ? [[a.name, a.type]] : [])));
     expect(types).toMatchObject({ "Ready for specification": "unstarted", "Specification review": "started", Blocked: "started" });

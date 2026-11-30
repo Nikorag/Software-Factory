@@ -1,7 +1,6 @@
 import { useState } from "react";
 import { CheckCircle2, CircleAlert, XCircle } from "lucide-react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
-import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -10,6 +9,7 @@ import { ago } from "@/lib/format";
 import type { HealthReport, SetupInfo, TeamAudit } from "@/lib/types";
 import { usePoll } from "@/hooks/usePoll";
 import { withTracker } from "@/lib/trackers";
+import { CreateMissing } from "./CreateMissing";
 
 /** What to do when a dependency is not ready, keyed by the health probe's name. */
 const HELP: Record<string, string> = {
@@ -52,7 +52,7 @@ export function LinearSetup({ info, onKey, onTeams, trackerId, keyPresent }: { i
     const r = await send<{ name: string }>("POST", "/api/setup/linear-key", { key, ...(trackerId && trackerId !== defaultId ? { tracker: trackerId } : {}) });
     if (r.ok) { setKey(""); setMsg({ ok: true, text: `Connected to Linear as ${r.data.name}. The key is stored in your keychain.` }); onKey?.(); void reload(); } else setMsg({ ok: false, text: r.error });
   };
-  const create = async (team: string) => { const r = await send<{ created: string[]; failed: { action: string; error: string }[] }>("POST", q(`/api/setup/linear/${encodeURIComponent(team)}/create`)); setMsg(r.ok ? { ok: r.data.failed.length === 0, text: `Created: ${r.data.created.join(", ") || "nothing"}${r.data.failed.length ? `. Failed: ${r.data.failed.map((f) => f.error).join("; ")}` : ""}` } : { ok: false, text: r.error }); void reload(); };
+  const create = async (team: string, includeOptional: boolean) => { const r = await send<{ created: string[]; failed: { action: string; error: string }[] }>("POST", q(`/api/setup/linear/${encodeURIComponent(team)}/create`), { includeOptional }); setMsg(r.ok ? { ok: r.data.failed.length === 0, text: `Created: ${r.data.created.join(", ") || "nothing"}${r.data.failed.length ? `. Failed: ${r.data.failed.map((f) => f.error).join("; ")}` : ""}` } : { ok: false, text: r.error }); void reload(); };
   return (
     <div className="grid gap-3">
       <div className="grid gap-1.5">
@@ -68,10 +68,7 @@ export function LinearSetup({ info, onKey, onTeams, trackerId, keyPresent }: { i
           <div key={t.key} className="rounded-md border p-3 text-sm">
             <div className="flex items-center gap-2"><b>{t.key}</b><span className="text-muted-foreground">{t.name} · {t.projects.length} project(s)</span><span className="flex-1" />
               {missing.length === 0 ? <span className="flex items-center gap-1 text-ok"><CheckCircle2 className="size-4" />ready</span> : (
-                <AlertDialog><AlertDialogTrigger asChild><Button size="sm" variant="outline">Create {missing.length} missing</Button></AlertDialogTrigger>
-                  <AlertDialogContent><AlertDialogHeader><AlertDialogTitle>Create in Linear team {t.key}?</AlertDialogTitle>
-                    <AlertDialogDescription>This adds these to your Linear workspace (it never edits or deletes anything): {missing.map((m) => m.name).join(", ")}.</AlertDialogDescription></AlertDialogHeader>
-                    <AlertDialogFooter><AlertDialogCancel>Not now</AlertDialogCancel><AlertDialogAction onClick={() => void create(t.key)}>Create them</AlertDialogAction></AlertDialogFooter></AlertDialogContent></AlertDialog>
+                <CreateMissing title={`Create in Linear team ${t.key}?`} adds="This adds these to your Linear workspace" missing={missing} onCreate={(o) => void create(t.key, o)} />
               )}</div>
             {missing.length ? <div className="mt-1 text-xs text-muted-foreground">Missing: {missing.map((m) => `${m.name}${m.required ? "" : " (optional)"}`).join(", ")}</div> : null}
           </div>

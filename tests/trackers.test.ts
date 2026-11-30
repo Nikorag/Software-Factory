@@ -325,9 +325,14 @@ describe("tracker connections through the dashboard API", () => {
     const r = await s.req("GET", "/api/setup/linear?tracker=oss", HOST);
     expect(r.json().teams).toEqual([expect.objectContaining({ key: "acme/b", audited: true })]);
     expect(s.asked).toContain("oss");
-    const made = await s.req("POST", `/api/setup/linear/${encodeURIComponent("acme/b")}/create?tracker=oss`, UI);
-    expect(made.json()).toMatchObject({ ok: true });
-    expect([...s.gh.repo("acme/b").labels.values()].map((l) => l.name)).toContain("status: In progress");
+    const create = (body?: object) => s.req("POST", `/api/setup/linear/${encodeURIComponent("acme/b")}/create?tracker=oss`, UI, body);
+    const labels = () => [...s.gh.repo("acme/b").labels.values()].map((l) => l.name);
+    expect((await create()).json()).toMatchObject({ ok: true });
+    expect(labels()).toContain("status: In progress");
+    expect(labels()).not.toContain(NAMES.labels.feature);                                            // optional ones only when asked for
+    expect((await create({ includeOptional: true })).json()).toMatchObject({ ok: true });
+    expect(labels()).toContain(NAMES.labels.feature);
+    expect((await s.req("GET", "/api/setup/linear?tracker=oss", HOST)).json().teams[0].audit).toMatchObject({ statuses: [], labels: [] });
     expect((await s.req("POST", "/api/setup/linear/x/create?tracker=work-jira", UI)).statusCode).toBe(400);   // Jira statuses are never created
     expect((await s.req("POST", "/api/setup/linear/x/create?tracker=ghost", UI)).statusCode).toBe(404);
     expect((await s.req("POST", "/api/setup/linear-key", UI, { key: "lin_api_" + "x".repeat(24), tracker: "oss" })).statusCode).toBe(400); // not a Linear connection
