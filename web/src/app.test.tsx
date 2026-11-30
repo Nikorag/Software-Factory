@@ -118,7 +118,7 @@ describe("job page layout follows the screen", () => {
       routes = { "/api/overview": overview(), "/api/jobs/j1": detail(job(), [exec("AUTOMATED_TESTING", "succeeded", 1)]) };
       app("/jobs/j1");
       const list = await screen.findByRole("tablist", { name: "Job sections" });
-      expect(within(list).getAllByRole("tab").map((t) => t.textContent)).toEqual(["Overview", "Stage history1", "Agent runs", "Decisions", "Ask Claude", "Files"]);
+      expect(within(list).getAllByRole("tab").map((t) => t.textContent)).toEqual(["Overview", "Stage history1", "Agent runs", "Usage", "Decisions", "Ask Claude", "Files"]);
       expect(within(list).getByRole("tab", { name: "Overview" })).toHaveAttribute("aria-selected", "true");
       expect(screen.getByRole("region", { name: "Pipeline" })).toBeInTheDocument();
       const agents = within(list).getByRole("tab", { name: "Agent runs" });

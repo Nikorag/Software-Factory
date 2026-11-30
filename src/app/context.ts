@@ -72,7 +72,8 @@ export function createContext(config: LoadedConfig, opts: { db?: DbHandle; logge
   // Built-in plugins plus any passed in here. Adding a provider is one entry in `plugins`: nothing else in the engine changes.
   const registry = createRegistry({ claudeBin: opts.claudeBin, extra: opts.plugins });
   const router = new ModelRouter(config.models, opts.agents ?? {}, (id) => config.projects.projects.find((p) => p.id === id)?.overrides?.models, registry);
-  const runner = new AgentRunner({ db: handle.db, router, logDir: join(dataDir, "logs", "agents"), protectedPaths: protectedPathsOf(config), usageFile: usageFile(dataDir),
+  const engineRef: { engine?: Engine } = {}; // filled in below: the runner asks the engine whether a job is over its limit before every agent run
+  const runner = new AgentRunner({ budgetStop: (jobId) => engineRef.engine?.budgetStop(jobId) ?? null, db: handle.db, router,logDir: join(dataDir, "logs", "agents"), protectedPaths: protectedPathsOf(config), usageFile: usageFile(dataDir),
     access: (id) => config.projects.projects.find((p) => p.id === id)?.overrides?.agentAccess ?? config.factory.agentAccess,
     projectBashAllow: (id) => config.projects.projects.find((p) => p.id === id)?.agentBashAllow ?? [],
     projectBashAny: (id) => config.projects.projects.find((p) => p.id === id)?.agentBashAny ?? false,
@@ -111,5 +112,6 @@ export function createContext(config: LoadedConfig, opts: { db?: DbHandle; logge
     }),
   };
   const engine = new Engine({ db: handle.db, logger, config, handlers, onCompleted: async (job) => { await distillJob(handle.db, job.id); retireExpiredLessons(handle.db, job.projectId); }, claudeLimits: () => readLimits(usageFile(dataDir)), observer: composeObservers(createLinearReporter(handle.db, { globalDryRun: () => config.factory.dryRun, planningMode }), { onStage: (job, stage, detail) => observeStage(notifier, job, stage, detail?.reason) }) });
+  engineRef.engine = engine;
   return { config, handle, logger, router, registry, runner, worktrees, linear, trackers, project, handlers, engine, hosts };
 }

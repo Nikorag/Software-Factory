@@ -15,6 +15,7 @@ const GLOW: Record<Tone, string> = {
 
 /** What a job is doing, in one or two words, and how loudly to say it. */
 export function statusOf(j: Job): { word: string; tone: Tone; pulse: boolean } {
+  if (j.pause) return { word: `Paused: plan limit${j.pause.resetsAt ? `, resets at ${new Date(j.pause.resetsAt).toLocaleString()}` : ""}`, tone: "wait", pulse: false };
   if (j.status === "running") return { word: "Running", tone: "go", pulse: true };
   if (j.status === "waiting") return { word: "Needs you", tone: "wait", pulse: true };
   if (j.status === "failed") return { word: "Failed", tone: "fail", pulse: false };

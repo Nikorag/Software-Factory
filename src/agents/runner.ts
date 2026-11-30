@@ -42,6 +42,7 @@ const readNote = (prompt: string, grants: string[]): string => (grants.length
 export class AgentRunner {
   constructor(private readonly d: {
     db: FactoryDb; router: ModelRouter; logDir: string; protectedPaths: string[]; git?: GitFn;
+    budgetStop?: (jobId: string) => string | null; // why this job may not start another agent run (over its time/token limit), or null
     usageFile?: string; // where the latest Claude plan-limit reading is kept
     access?: (projectId?: string) => "restricted" | "unrestricted"; // per project; default restricted
     projectBashAllow?: (projectId?: string) => string[]; // per project extra shell prefixes for the restricted implementer
@@ -61,6 +62,9 @@ export class AgentRunner {
     if (profile !== "read-only" && !(caps.tools && caps.writesWorktree)) {
       return { ok: false, text: "", denials: [], exitCode: null, durationMs: 0, failure: "error", error: `plugin ${route.plugin} cannot write the worktree and may only serve read-only requests (role ${step.role})`, route, violations: [] };
     }
+    // Before any run is recorded or started: a job over its limit starts no further agent run, even inside a multi-run stage.
+    const stop = step.jobId ? this.d.budgetStop?.(step.jobId) : null;
+    if (stop) return { ok: false, text: "", denials: [], exitCode: null, durationMs: 0, failure: "error", error: `${stop}: no further agent run was started`, route, violations: [] };
     const access = profile === "implementer" ? (this.d.access?.(step.projectId) ?? "restricted") : "restricted";
     if (access === "unrestricted" && step.jobId) {
       db.insert(decisions).values({ jobId: step.jobId, kind: "agent.unrestricted", decision: `${step.role} runs with unrestricted access (Claude Code auto mode)`, rationale: "agentAccess is `unrestricted`", actor: "factory" }).run();

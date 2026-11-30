@@ -136,6 +136,9 @@ export const FactoryConfig = z.object({
   // Skills (SKILL.md files) every agent run of this profile receives, unless a project has a skill of the same name. Operator-trusted input.
   skills: z.array(SkillRef).max(MAX_SKILLS).default([]),
   maxRemediationAttempts: z.number().int().min(0).max(10).default(3),
+  // Optional per-job limits (unset = none). A job that has used more than this since it was created (or last continued) is held for a person.
+  maxJobSeconds: z.number().int().min(60).max(7 * 86_400).optional(),
+  maxJobTokens: z.number().int().min(1000).max(1_000_000_000).optional(),
   // How many implement-then-check-against-the-spec rounds one implementation stage may take before it stops for a person. (Not the fix cycle limit: that is review and CI fixes.)
   maxImplementationPasses: z.number().int().min(1).max(10).default(3),
   // Delivery is PR-only by decision: the factory opens pull requests and never merges them. `auto` does not exist yet.
@@ -240,6 +243,8 @@ export const ProjectOverrides = z.object({
   pickupMode: z.enum(["automatic", "manual"]).optional(),
   maxConcurrentJobs: z.number().int().min(1).max(8).optional(), // jobs of THIS project running at once (default 1: each job has its own worktree, but tickets in one repository tend to touch the same files)
   maxRemediationAttempts: z.number().int().min(0).max(10).optional(),
+  maxJobSeconds: z.number().int().min(60).max(7 * 86_400).optional(), // this project's per-job time limit: beats factory.maxJobSeconds
+  maxJobTokens: z.number().int().min(1000).max(1_000_000_000).optional(), // this project's per-job token limit: beats factory.maxJobTokens
   maxImplementationPasses: z.number().int().min(1).max(10).optional(),
   sizeCheck: SizeCheck.optional(), // this project's override of workflow.size_check
   agentAccess: z.enum(["restricted", "unrestricted"]).optional(), // this project's override of factory.agentAccess

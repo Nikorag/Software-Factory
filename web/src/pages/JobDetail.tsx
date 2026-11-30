@@ -28,6 +28,7 @@ import { useIsMobile } from "@/hooks/useMediaQuery";
 import { deriveFlow, modeOfJob, nodesFor } from "@/lib/pipeline";
 import type { Invocation, Job, JobDetail as D } from "@/lib/types";
 import { RunLessons } from "@/components/job/RunLessons";
+import { JobUsagePanel } from "@/components/UsagePanel";
 import { usePoll } from "@/hooks/usePoll";
 import { ConnectionBanner, useOffline } from "@/components/ConnectionBanner";
 import { cn } from "@/lib/utils";
@@ -117,6 +118,7 @@ export function JobDetail() {
     ...(canRequest ? [{ id: "changes", label: "Request changes", count: openFeedback || undefined }] : []),
     { id: "history", label: "Stage history", count: execAll.length },
     { id: "agents", label: "Agent runs", count: d.invocations.length },
+    { id: "usage", label: "Usage" },
     { id: "decisions", label: "Decisions", count: d.decisions.length },
     ...(d.plan ? [{ id: "prompt", label: "Prompt" }] : []),
     { id: "chat", label: "Ask Claude" },
@@ -175,6 +177,15 @@ export function JobDetail() {
           actions={<Button variant="outline" disabled={locked} onClick={() => void run("retry", `/api/jobs/${j.id}/retry`)}>{pending === "retry" ? <Loader2 className="animate-spin" /> : <RotateCcw />}Retry</Button>}>
           <p className="max-w-2xl text-sm text-muted-foreground">This project asks you to check the generated prompt before the implementation starts. Confirm to continue, or ask for changes: the step runs again with your note. No agent runs while this waits.</p>
           <GatePanel jobId={j.id} plan={d.plan ?? null} locked={locked} onDecided={reload} />
+        </NeedsYou>
+      ) : held && j.budgetHold ? (
+        <NeedsYou tone="wait" label="Usage limit" title={`Stopped at ${stageLabel(j.heldFromStage ?? j.stage)}`}
+          actions={<>
+            <Button disabled={locked} onClick={() => void run("continue", `/api/jobs/${j.id}/continue`)}>{pending === "continue" ? <Loader2 className="animate-spin" /> : <RotateCcw />}Continue</Button>
+            <Button variant="outline" disabled={locked} onClick={() => void run("retry", `/api/jobs/${j.id}/retry`)}>Retry with fresh counters</Button>
+          </>}>
+          <p className="max-w-2xl text-sm text-muted-foreground" data-testid="budget-reason">{j.lastError}</p>
+          <p className="text-xs text-muted-foreground">Continue resumes at {stageLabel(j.heldFromStage ?? j.stage)}; the limit then counts only usage from this point on.</p>
         </NeedsYou>
       ) : held && j.stage !== "CANCELLED" ? (
         <NeedsYou tone={j.stage === "FAILED" ? "fail" : "wait"} label={j.stage === "FAILED" ? "Failed" : "Needs you"} title={`Stopped at ${stageLabel(j.heldFromStage ?? j.stage)}`}
@@ -283,7 +294,12 @@ export function JobDetail() {
           {log !== null ? <pre className="max-h-96 overflow-auto whitespace-pre-wrap border border-[var(--z-line)] bg-[#0a0a0a] p-3 text-xs">{log}</pre> : null}
         </TabsPrimitive.Content>
 
-        <TabsPrimitive.Content value="decisions" className={cn(panel, "grid gap-4 outline-none")}>
+        <TabsPrimitive.Content value="usage" className={cn(panel, "grid gap-4 outline-none")}>
+          <SectionHead title="Usage" note="tokens, time and agent runs" />
+          <JobUsagePanel usage={d.usage} budget={d.budget} />
+        </TabsPrimitive.Content>
+
+        <TabsPrimitive.Content value="decisions"className={cn(panel, "grid gap-4 outline-none")}>
           <SectionHead title="Decisions" note={`${d.decisions.length} · newest first`}>
             {d.decisions.length ? <Filter label="Filter decisions" value={fd} onChange={setFd} placeholder="Filter decisions" /> : null}
           </SectionHead>
