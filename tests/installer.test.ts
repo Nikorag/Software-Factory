@@ -1,4 +1,4 @@
-import { chmodSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, symlinkSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { describe, expect, it } from "vitest";
@@ -12,7 +12,12 @@ const stub = (dir: string, name: string, body = "exit 0") => { const f = join(di
 function check(tools: Record<Tool, string | true>, args = ["--check"]) {
   const bin = tmp(), home = tmp();
   for (const [n, body] of Object.entries(tools)) stub(bin, n, body === true ? "exit 0" : body);
-  const r = spawnSync("/bin/bash", [INSTALL, ...args], { env: { PATH: `${bin}:/usr/bin:/bin`, HOME: home, FACTORY_HOME: join(home, "fh"), FACTORY_REF: "main" }, encoding: "utf8" });
+  // System tools via symlinks to a fixed list, so a real system-wide bwrap (Linux CI) is never found unless stubbed.
+  const sys = tmp();
+  for (const n of ["sed", "sort", "tail", "head", "grep", "cat", "tr", "env", "dirname", "basename", "mkdir", "uname", "ls", "printf"]) {
+    for (const d of ["/usr/bin", "/bin"]) if (existsSync(join(d, n)) && !existsSync(join(sys, n))) symlinkSync(join(d, n), join(sys, n));
+  }
+  const r = spawnSync("/bin/bash", [INSTALL, ...args], { env: { PATH: `${bin}:${sys}`, HOME: home, FACTORY_HOME: join(home, "fh"), FACTORY_REF: "main" }, encoding: "utf8" });
   return { out: `${r.stdout}${r.stderr}`.replace(/\x1b\[[0-9;]*m/g, ""), code: r.status, home, touched: readdirSync(home) };
 }
 const GOOD = {
@@ -72,6 +77,38 @@ describe.skipIf(process.platform !== "darwin")("install.sh preflight", () => {
     expect(r.out).toContain("unknown option: --dryrun");
     expect(r.out).not.toContain("checking your machine");
     expect(r.touched).toEqual([]);
+  });
+});
+
+// `uname` is stubbed, so this runs on any host.
+describe("install.sh preflight on Linux (bubblewrap)", () => {
+  const LINUX = { ...GOOD, uname: "echo Linux", bwrap: "exit 0" };
+  it("accepts Linux when bwrap is installed and works, and says so", () => {
+    const r = check(LINUX);
+    expect(r.code).toBe(0);
+    expect(r.out).toContain("✓ Linux");
+    expect(r.out).toContain("✓ bubblewrap (sandbox)");
+    expect(r.touched).toEqual([]);
+  });
+  it("fails with an install hint when bwrap is missing, changing nothing", () => {
+    const { bwrap: _b, ...rest } = LINUX; void _b;
+    const r = check(rest);
+    expect(r.code).not.toBe(0);
+    expect(r.out).toContain("✗ bubblewrap ('bwrap', the project-command sandbox) is not installed");
+    expect(r.out).toContain("fix: Debian/Ubuntu: sudo apt install bubblewrap");
+    expect(r.touched).toEqual([]);
+  });
+  it("fails when bwrap is present but cannot create namespaces", () => {
+    const r = check({ ...LINUX, bwrap: "exit 1" });
+    expect(r.code).not.toBe(0);
+    expect(r.out).toContain("✗ bubblewrap is installed but cannot create its sandbox");
+    expect(r.out).toContain("apparmor_restrict_unprivileged_userns");
+  });
+  it("still rejects other systems, naming Windows as unsupported", () => {
+    const r = check({ ...GOOD, uname: "echo MINGW64_NT" });
+    expect(r.code).not.toBe(0);
+    expect(r.out).toContain("macOS or Linux is required (found MINGW64_NT)");
+    expect(r.out).toContain("Windows is not supported");
   });
 });
 

@@ -6,7 +6,7 @@ import { z } from "zod";
 import { BUNDLED_CONFIG_DIR, ConfigError, homeConfigDir, loadConfig } from "./load.js";
 import { carryRepoFiles } from "./repo-file.js";
 import { SkillRefInput, validateSkills } from "./skills.js";
-import { MAX_SKILLS, BUILTIN_TRACKER_IDS, GatePoint, GithubIssuesConfig, JIRA_LABEL_KEYS, JIRA_STATUS_KEYS, KIND_NAME, ProjectInput, ReviewerRoute, TrackerId, TrackerKind, ProjectOverrides, type LoadedConfig } from "./schema.js";
+import { MAX_SKILLS, BUILTIN_TRACKER_IDS, GatePoint, VisualCapture, GithubIssuesConfig, JIRA_LABEL_KEYS, JIRA_STATUS_KEYS, KIND_NAME, McpServer, McpServerName, ProjectInput, ReviewerRoute, InstanceId, PluginInstanceConfig, TrackerId, TrackerKind, ProjectOverrides, type LoadedConfig } from "./schema.js";
 
 const FILES = ["factory.yaml", "linear.yaml", "models.yaml", "workflows.yaml", "projects.yaml"];
 /** Files that describe tracker connections: every validation copy needs them, or a project naming one would look unknown. */
@@ -43,6 +43,7 @@ export const ProjectSettings = z.object({
   gates: z.array(GatePoint).max(10).optional(), // human gates (confirm or ask for changes); absent keeps what projects.yaml has
   skills: z.array(SkillRefInput).max(MAX_SKILLS).optional(), // SKILL.md files for this project's agents; absent keeps what projects.yaml has, [] clears
   commands: z.object({ install: z.string().max(500).optional(), build: z.string().max(500).optional(), test: z.string().max(500).optional(), lint: z.string().max(500).optional(), typecheck: z.string().max(500).optional(), visual: z.string().max(500).optional() }).default({}),
+  visualCapture: VisualCapture.optional(), // opt-in before/after screenshots (needs allowLoopback); absent keeps what projects.yaml has
 });
 export type ProjectSettings = z.infer<typeof ProjectSettings>;
 
@@ -50,7 +51,7 @@ export type ProjectSettings = z.infer<typeof ProjectSettings>;
 const deepClean = (v: unknown): unknown => {
   if (Array.isArray(v)) return v.map(deepClean);
   if (v && typeof v === "object") {
-    const o = Object.fromEntries(Object.entries(v).map(([k, x]) => [k, deepClean(x)]).filter(([, x]) => x !== undefined && x !== "" && !(typeof x === "object" && x !== null && Object.keys(x).length === 0)));
+    const o = Object.fromEntries(Object.entries(v).map(([k, x]) => [k, deepClean(x)]).filter(([, x]) => x !== undefined && x !== "" && !(typeof x === "object" && x !== null && !Array.isArray(x) && Object.keys(x).length === 0))); // an empty list is kept: `mcpServers: []` means "none", not "follow the profile"
     return Object.keys(o).length ? o : undefined;
   }
   return v;
@@ -88,10 +89,10 @@ export function upsertProject(input: unknown, dir = seedHomeConfig()): LoadedCon
   if (isSeq(list)) list.flow = false; // an empty `projects: []` is flow style: a project list should read as a normal block list
   const at = list.items.findIndex((x) => x.toJSON().id === p.id);
   // Fields the form does not edit survive a save: an absent value keeps what the file already has.
-  const before = at >= 0 ? (list.items[at]!.toJSON() as { allowLoopback?: boolean; agentBashAllow?: string[]; agentBashAny?: boolean; gates?: string[]; skills?: { name: string; path: string }[] }) : {};
+  const before = at >= 0 ? (list.items[at]!.toJSON() as { allowLoopback?: boolean; agentBashAllow?: string[]; agentBashAny?: boolean; gates?: string[]; skills?: { name: string; path: string }[]; overrides?: { sizeCheck?: string }; visualCapture?: unknown }) : {};
   const skills = p.skills ? validateSkills(p.skills) : before.skills; // new skills are checked now; untouched ones are left as they are
   const keep = { allowLoopback: p.allowLoopback ?? before.allowLoopback, agentBashAny: p.agentBashAny ?? before.agentBashAny, agentBashAllow: p.agentBashAllow ?? before.agentBashAllow, gates: p.gates ?? before.gates };
-  const node = doc.createNode(clean({ ...p, specKit: p.specKit === false ? false : undefined, allowLoopback: keep.allowLoopback || undefined, agentBashAllow: keep.agentBashAllow, agentBashAny: keep.agentBashAny || undefined, gates: keep.gates?.length ? [...new Set(keep.gates)] : undefined, skills: skills?.length ? skills : undefined, linear: p.linear && clean(p.linear), host: p.host === "bitbucket" ? "bitbucket" : undefined, github: clean(p.github), bitbucket: clean(p.bitbucket), commands: clean(p.commands), overrides: deepClean(p.overrides) }));
+  const node = doc.createNode(clean({ ...p, specKit: p.specKit === false ? false : undefined, allowLoopback: keep.allowLoopback || undefined, agentBashAllow: keep.agentBashAllow, agentBashAny: keep.agentBashAny || undefined, gates: keep.gates?.length ? [...new Set(keep.gates)] : undefined, skills: skills?.length ? skills : undefined, linear: p.linear && clean(p.linear), host: p.host === "bitbucket" ? "bitbucket" : undefined, github: clean(p.github), bitbucket: clean(p.bitbucket), commands: clean(p.commands), visualCapture: p.visualCapture ?? before.visualCapture, overrides: deepClean({ ...p.overrides, sizeCheck: p.overrides?.sizeCheck ?? before.overrides?.sizeCheck }) })); // sizeCheck has no field in the editor: a save without it keeps the stored value
   (node as YAMLMap).flow = false;
   const i = list.items.findIndex((x) => x.toJSON().id === p.id);
   if (i >= 0) list.set(i, node); else list.add(node);
@@ -114,7 +115,9 @@ export function applyProjects(live: LoadedConfig, fresh: LoadedConfig): void {
 }
 
 // ---- global workflow settings (concurrency, fix-cycle limit, models per task) ----
-const Route = z.object({ provider: z.enum(["anthropic", "local"]), model: z.string().min(1).max(100) });
+// Saved routes name a plugin instance. The legacy `provider` form is still accepted (older dashboards, saved profiles).
+const Route = z.object({ plugin: InstanceId.optional(), provider: z.enum(["anthropic", "local"]).optional(), model: z.string().min(1).max(100) })
+  .refine((r) => (r.plugin === undefined) !== (r.provider === undefined), { message: "a route names a plugin instance (or a legacy provider), exactly one" });
 export const GlobalSettings = z.object({
   githubAccount: z.string().regex(/^[A-Za-z0-9-]{1,39}$/).or(z.literal("")).optional(), // "" = none
   pickupMode: z.enum(["automatic", "manual"]).optional(),
@@ -169,6 +172,24 @@ export function applyGlobal(live: LoadedConfig, fresh: LoadedConfig): void {
   applyProjects(live, fresh); // projects that follow the profile's default GitHub account pick up the change
   Object.assign(live.models.routes, fresh.models.routes);
   live.models.routes.independent_review = fresh.models.routes.independent_review; // Object.assign keeps a stale value when the reviewer was cleared
+}
+
+// ---- plugin instances: named provider configurations that routes reference ----
+export const PluginInstances = z.record(InstanceId, PluginInstanceConfig);
+
+/** Replaces the `plugins:` block of models.yaml (comments elsewhere preserved). Refused when it would leave the config unloadable, e.g. a route still names a removed instance. */
+export function updatePluginInstances(input: unknown, dir = seedHomeConfig()): LoadedConfig {
+  const instances = PluginInstances.parse(input);
+  editYaml(dir, "models.yaml", (d) => {
+    if (Object.keys(instances).length) d.set("plugins", d.createNode(instances)); else d.delete("plugins");
+  });
+  return loadConfig(dir);
+}
+
+/** Apply new plugin instances to the config object the running service holds (the router reads it live). */
+export function applyPlugins(live: LoadedConfig, fresh: LoadedConfig): void {
+  for (const k of Object.keys(live.models.plugins)) delete live.models.plugins[k];
+  Object.assign(live.models.plugins, fresh.models.plugins);
 }
 
 // ---- tracker: which one this profile uses, and the Jira connection and mapping ----
@@ -310,6 +331,45 @@ export function removeBitbucketCredential(name: string, dir = seedHomeConfig()):
 export function applyBitbucket(live: LoadedConfig, fresh: LoadedConfig): void {
   live.bitbucket.credentials = fresh.bitbucket.credentials;
   live.bitbucket.keychainService = fresh.bitbucket.keychainService;
+}
+
+// ---- MCP servers (definitions in factory.yaml; secret values are in the keychain and never pass through here) ----
+export function setMcpServer(server: unknown, dir = seedHomeConfig()): LoadedConfig {
+  const s = McpServer.parse(server);
+  const clean = { name: s.name, type: s.type, ...(s.command ? { command: s.command } : {}), ...(s.args.length ? { args: s.args } : {}), ...(s.url ? { url: s.url } : {}), ...(s.env.length ? { env: s.env } : {}), ...(Object.keys(s.headers).length ? { headers: s.headers } : {}) };
+  editYaml(dir, "factory.yaml", (d) => {
+    const list = (d.getIn(["mcp", "servers"]) as { toJSON(): unknown } | undefined)?.toJSON() as { name: string }[] | undefined;
+    const next = [...(list ?? [])];
+    const i = next.findIndex((x) => x.name === s.name);
+    if (i >= 0) next[i] = clean as never; else next.push(clean as never);
+    d.setIn(["mcp", "servers"], d.createNode(next));
+  });
+  return loadConfig(dir);
+}
+
+/** Removes a server and drops it from the profile default. Refuses while a project still selects it. */
+export function removeMcpServer(name: string, dir = seedHomeConfig()): LoadedConfig {
+  const cur = loadConfig(dir);
+  if (!cur.factory.mcp.servers.some((s) => s.name === name)) throw new ConfigError(`there is no MCP server "${name}"`);
+  const users = cur.projects.projects.filter((p) => p.overrides?.mcpServers?.includes(name)).map((p) => p.id);
+  if (users.length) throw new ConfigError(`${users.join(", ")} still select${users.length === 1 ? "s" : ""} "${name}": deselect it there first`);
+  editYaml(dir, "factory.yaml", (d) => {
+    d.setIn(["mcp", "servers"], d.createNode(cur.factory.mcp.servers.filter((s) => s.name !== name).map((s) => ({ ...s }))));
+    d.setIn(["mcp", "defaultServers"], d.createNode(cur.factory.mcp.defaultServers.filter((n) => n !== name)));
+  });
+  return loadConfig(dir);
+}
+
+/** The servers every project gets unless it selects its own. */
+export function setMcpDefaults(names: string[], dir = seedHomeConfig()): LoadedConfig {
+  const list = z.array(McpServerName).max(100).parse(names);
+  editYaml(dir, "factory.yaml", (d) => { d.setIn(["mcp", "defaultServers"], d.createNode([...new Set(list)])); }); // loadConfig refuses an unknown name
+  return loadConfig(dir);
+}
+
+/** Apply to the running config (the runner resolves servers from it on every run). */
+export function applyMcp(live: LoadedConfig, fresh: LoadedConfig): void {
+  live.factory.mcp = fresh.factory.mcp;
 }
 
 // ---- advanced factory settings: safety and housekeeping keys of factory.yaml. Local only (never reachable from a hub session). ----

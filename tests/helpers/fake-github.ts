@@ -1,4 +1,4 @@
-import { GitHubError, type CheckInfo, type GitHubClient, type PrComment, type PrInfo } from "../../src/github/client.js";
+import { GitHubError, type CheckInfo, type GitHubClient, type PrComment, type PrCommit, type PrInfo } from "../../src/github/client.js";
 
 /**
  * In-memory GitHub. NOTE what it cannot do: there is no merge method, mirroring the real `GitHubClient`. A "human merge"
@@ -37,8 +37,29 @@ export class FakeGitHub implements GitHubClient {
   /** Comments people have written on the PR (the factory's own are in `comments`). */
   prCommentList: PrComment[] = [];
   async prComments() { this.calls.push("prComments"); this.maybeFail("prComments"); return this.prCommentList; }
+  /** Commits on the PR branch, by PR number. */
+  commitsByPr: Record<number, PrCommit[]> = {};
+  async listPrCommits(_repo: string, number: number) { this.calls.push("listPrCommits"); this.maybeFail("listPrCommits"); return this.commitsByPr[number] ?? []; }
+  /** Test-only: a commit lands on the PR branch (default author: the factory). */
+  addCommit(number: number, o: Partial<PrCommit> = {}) { const l = (this.commitsByPr[number] ??= []); l.push({ sha: `sha${l.length + 1}`, email: "factory@localhost", name: "Software Factory", ...o }); }
   /** Test-only: someone comments on the PR in GitHub. */
   humanComments(body: string, o: Partial<PrComment> = {}) { const n = this.prCommentList.length + 1; this.prCommentList.push({ id: `ic:${n}`, author: "jamie", association: "OWNER", body, url: `https://github.com/o/r/pull/1#issuecomment-${n}`, path: null, line: null, createdAt: new Date(Date.now() + n).toISOString(), ...o }); }
+
+  /** Replies the factory posted on inline review threads (`rc:` ids). */
+  replies: { commentId: string; body: string }[] = [];
+  async replyToThread(_repo: string, _n: number, commentId: string, body: string) { this.calls.push("replyToThread"); this.maybeFail("replyToThread"); this.replies.push({ commentId, body }); }
+  /** Test-only: a reviewer leaves an inline review comment (`rc:`), or a review summary with `review(..., { id: "rv:n" })`. */
+  inlineReview(body: string, o: Partial<PrComment> = {}) { const n = this.prCommentList.length + 1; this.humanComments(body, { id: `rc:${100 + n}`, path: "src/due.js", line: 1, ...o }); }
+  reviewSummary(body: string, o: Partial<PrComment> = {}) { const n = this.prCommentList.length + 1; this.humanComments(body, { id: `rv:${200 + n}`, state: "CHANGES_REQUESTED", ...o }); }
+  /**
+   * The factory must only ever reply: there is no resolve, dismiss, approve or merge on the client interface, and nothing here records one.
+   * Throws if any such operation exists on this fake or appears in the call log.
+   */
+  assertNoResolve() {
+    const forbidden = /resolve|dismiss|approve|merge/i;
+    const methods = Object.getOwnPropertyNames(Object.getPrototypeOf(this)).filter((m) => !m.startsWith("human") && m !== "assertNoResolve" && forbidden.test(m));
+    if (methods.length || this.calls.some((c) => forbidden.test(c))) throw new Error(`the factory called a forbidden operation: ${[...methods, ...this.calls.filter((c) => forbidden.test(c))].join(", ")}`);
+  }
 
   /** Test-only: what a person does in the GitHub UI. */
   humanMerges(number = 1) { const p = this.prs.find((x) => x.number === number)!; p.state = "MERGED"; p.mergedAt = new Date().toISOString(); }

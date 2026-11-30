@@ -1,11 +1,13 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { and, desc, eq, inArray } from "drizzle-orm";
-import { artifacts, decisions, stageExecutions } from "../db/schema.js";
+import { artifacts, decisions, jobs, stageExecutions } from "../db/schema.js";
 import { createHash } from "node:crypto";
 import type { StageHandler, StageResult } from "../core/engine.js";
 import { runProjectCommand, SandboxUnavailable, type CommandKind, type CommandResult } from "../exec/commands.js";
 import { writeExecWrapper } from "../exec/factory-exec.js";
+import { captureVisual as realCaptureVisual, visualSection, type VisualEvidence } from "../exec/visual.js";
+import { evidenceBranch, manifestPath, type EvidenceManifest } from "../repo/evidence.js";
 import { ensureDependencies } from "../exec/deps.js";
 import { git as realGit } from "../repo/git.js";
 import { createStageKit, type StageKitDeps } from "../app/stage-kit.js";
@@ -18,6 +20,8 @@ import { latestPlan, planExcerpt, type StoredPlan } from "../planning/plan.js";
 import type { PlanningMode, ProjectConfig } from "../config/schema.js";
 import { createConflictHandler, DEFAULT_MAX_CONFLICT_RESOLUTIONS } from "./conflicts.js";
 import type { GitHubClient } from "../github/client.js";
+import { asFinding, feedbackFindingId, feedbackIdOf, isThreaded, listFeedback, replyOnThread, setFeedbackStatus } from "../core/feedback.js";
+import { repoSlug } from "../delivery/handlers.js";
 import { ClaudeReview, CodeReview, Converge, DirectResult, FailureSummary, FinalReview, ImplRemediation, ImplementResult, SecurityReview } from "./schemas.js";
 import { scanHistoryForSecrets } from "./secrets.js";
 import { findProtectedChanges } from "../agents/guard.js";
@@ -40,6 +44,8 @@ export interface ImplDeps extends StageKitDeps {
   agentBashAny?: (projectId: string) => boolean; // project opt-in to general Bash for the restricted implementer (changes the prompt only; the policy is applied by the runner)
   settings: { protectedPaths: string[]; commandTimeoutSeconds: number; sandbox: { required: boolean; readAllow?: string[]; writeAllow?: string[] } };
   runCommand?: typeof runProjectCommand; // injectable for tests
+  /** Opt-in before/after screenshots (projects with `visualCapture` only); injectable for tests. */
+  captureVisual?: typeof realCaptureVisual;
 }
 
 const MIN = 60_000;
@@ -124,7 +130,7 @@ export function createImplementationHandlers(d: ImplDeps) {
   /** Latest blocking findings from the most recent stage that asked for remediation. */
   function latestFindings(jobId: string): unknown[] {
     const row = d.db.select().from(stageExecutions)
-      .where(and(eq(stageExecutions.jobId, jobId), eq(stageExecutions.outcome, "succeeded"), inArray(stageExecutions.stage, ["AUTOMATED_TESTING", "LOCAL_MODEL_REVIEW", "CLAUDE_REVIEW", "FINAL_VALIDATION", "CI_VALIDATION", "MERGE_VALIDATION", "MERGING"])))
+      .where(and(eq(stageExecutions.jobId, jobId), eq(stageExecutions.outcome, "succeeded"), inArray(stageExecutions.stage, ["AUTOMATED_TESTING", "LOCAL_MODEL_REVIEW", "CLAUDE_REVIEW", "FINAL_VALIDATION", "CI_VALIDATION", "MERGE_VALIDATION", "MERGING", "REVIEW_FEEDBACK"])))
       .orderBy(desc(stageExecutions.id)).limit(1).get();
     const f = ((row?.outputJson ? JSON.parse(row.outputJson) : {}) as { details?: { findings?: { severity: string }[] } }).details?.findings ?? [];
     return f.filter((x) => isBlocking(x.severity));
@@ -401,10 +407,40 @@ export function createImplementationHandlers(d: ImplDeps) {
     return { kind: "ok", output: { findings, head: at, deferred: t.deferred, settled: t.settled } };
   };
 
+  /** Post each question where the reviewer asked (their thread). Best-effort: the job stops for an answer either way. */
+  const askOnThreads = async (jobId: string, project: ProjectConfig, questions: { id: string; question: string }[]): Promise<void> => {
+    if (!d.github) return;
+    try {
+      const prUrl = d.db.select().from(jobs).where(eq(jobs.id, jobId)).get()?.prUrl;
+      const number = Number(/\/pull(?:-requests)?\/(\d+)/.exec(prUrl ?? "")?.[1]);
+      if (!number) return;
+      const repo = await repoSlug(project, git);
+      const gh = d.github(project);
+      const rows = listFeedback(d.db, jobId);
+      for (const q of questions) {
+        const fid = feedbackIdOf(q.id);
+        const row = fid === undefined ? undefined : rows.find((x) => x.id === fid);
+        if (row) await replyOnThread(gh, repo, number, row, `**Question before changing this:** ${q.question}\n\nThe Software Factory has stopped and nothing has been pushed. ${isThreaded(row.externalId) && row.source === "review" ? "A maintainer can answer by replying on this thread." : "A maintainer can answer by repeating the request with the answer, as a `/software-factory` comment or on the factory's job page."}`);
+      }
+    } catch { /* the question is also in the job's reason */ }
+  };
+
   const remediation: StageHandler = async (ctx) => {
     const p = await prepare(ctx.job);
     if (!p.ok) return p.stop;
-    const findings = latestFindings(ctx.job.id) as Finding[];
+    const rows = listFeedback(d.db, ctx.job.id);
+    // A question is outstanding (asked) or was closed without a way to answer it (ignored): never re-ask these.
+    const waiting = new Set(rows.filter((f) => f.status === "asked" || f.status === "ignored").map((f) => feedbackFindingId(f.id)));
+    // Feedback findings are rebuilt from their rows, so an answer given since the stage that raised them reaches the agent on any resume path.
+    // A row queued again by an answer is now in progress here, so the next poll cannot send it (and spend a second cycle) again.
+    const all = (latestFindings(ctx.job.id) as Finding[]).map((f) => {
+      const row = rows.find((x) => feedbackFindingId(x.id) === f.id);
+      if (!row || waiting.has(f.id)) return f;
+      if (row.status === "pending") setFeedbackStatus(d.db, [row.id], "applying");
+      return asFinding(row) as Finding;
+    });
+    const findings = all.filter((f) => !waiting.has(f.id));
+    if (findings.length === 0 && all.length > 0) return { kind: "needs_attention", reason: `No actionable request is left (no answer has been read yet): ${[...waiting].join(", ")} ${waiting.size === 1 ? "is" : "are"} waiting for an answer or was closed with a question. Reply on the question's thread and resume the job, or make a new /software-factory comment or job-page request that includes the answer.` };
     if (findings.length === 0) return { kind: "ok", output: { note: "no blocking findings to remediate" } };
     const early = await secretStop(p.cwd, p.info.base); // no agent run can fix a secret already in history
     if (early) return early;
@@ -428,6 +464,26 @@ export function createImplementationHandlers(d: ImplDeps) {
     await commitAll(p.cwd, `fix(${p.issue.identifier}): address review findings`, git);
     const leak = await secretStop(p.cwd, p.info.base);
     if (leak) return leak;
+    // Review feedback the agent cannot act on (ambiguous, or in conflict with another request or the ticket): ask on the thread and stop. Nothing is pushed.
+    const unclear = r.data!.unclear;
+    if (unclear.length) {
+      for (const u of unclear) record(ctx.job.id, "remediation.unclear", u.id, u.question);
+      // The question stays with the request (status `asked`): it is not re-sent until a trusted reviewer answers on the thread.
+      // Only an inline thread can carry an answer back to its request (`asked`). Anything else (a review summary, a command, the job page)
+      // is closed as not applied with the question recorded: the way forward is a new request that includes the answer.
+      const rowsNow = listFeedback(d.db, ctx.job.id);
+      const threadless: string[] = [];
+      for (const u of unclear) {
+        const fid = feedbackIdOf(u.id);
+        const row = fid === undefined ? undefined : rowsNow.find((x) => x.id === fid);
+        if (!row) continue;
+        if (row.source === "review" && isThreaded(row.externalId)) setFeedbackStatus(d.db, [row.id], "asked", u.question);
+        else { setFeedbackStatus(d.db, [row.id], "ignored", `Question: ${u.question} (repeat the request with the answer, as a /software-factory comment or on the job page)`); threadless.push(u.id); }
+      }
+      await askOnThreads(ctx.job.id, project, unclear);
+      const route = threadless.length ? `\n\n${threadless.join(", ")} ${threadless.length === 1 ? "has" : "have"} no thread to answer on: make a new /software-factory comment or job-page request that includes the answer.` : "";
+      return { kind: "needs_attention", reason: `The implementer cannot act on ${unclear.map((u) => u.id).join(", ")} without an answer; nothing was pushed. The question${unclear.length === 1 ? " was" : "s were"} posted on the pull request.\n\n${unclear.map((u) => `- ${u.id}: ${u.question}`).join("\n")}\n\nFor an inline review thread, a maintainer answers by replying on the thread; then resume the job and it picks the answer up.${route}` };
+    }
     const after = await head(p.cwd);
     // Nothing changed and nothing was settled: another test-and-review cycle would see exactly the same thing. Retry this step,
     // which tells the implementer why (previousFailures), instead of spending a full fix cycle.
@@ -446,6 +502,47 @@ export function createImplementationHandlers(d: ImplDeps) {
     }
     return { kind: "ok", output: { accepted: r.data!.accepted, rejected, deferred, refused, summary: r.data!.summary, head: after, changed: after !== before } };
   };
+
+  /**
+   * Opt-in visual evidence. Projects without `visualCapture` get nothing (no process, no branch, no report section). A failure is part of the
+   * evidence (FAILED), never a stop: the PR is still opened. Screenshots stay in the job directory; delivery pushes them to their own branch.
+   */
+  async function visualEvidence(ctx: Parameters<StageHandler>[0], project: ProjectConfig, p: Extract<Awaited<ReturnType<typeof prepare>>, { ok: true }>): Promise<{ evidence: VisualEvidence; linkBase?: string; branch?: string } | undefined> {
+    const cfg = project.visualCapture;
+    if (!cfg) return undefined;
+    const skipped = (reason: string): { evidence: VisualEvidence } => ({ evidence: { status: "skipped", reason, routes: [], failures: [], files: [] } });
+    let slug: string | undefined;
+    if (project.allowLoopback) {
+      if (project.host !== "github") return skipped("screenshots are linked from a GitHub branch, and this project is not hosted on GitHub. Nothing was started.");
+      try { slug = await repoSlug(project, git); } catch (e) { return skipped(`the GitHub repository could not be determined (${(e as Error).message}). Nothing was started.`); }
+    }
+    const dir = join(jobDir(ctx.job.id), "visual");
+    rmSync(dir, { recursive: true, force: true }); // a repeat of this stage starts clean
+    try {
+      const evidence = await (d.captureVisual ?? realCaptureVisual)({
+        config: cfg, allowLoopback: project.allowLoopback, repo: project.repository, baseRef: p.info.base, jobWorktree: p.cwd, dir, profileDir: join(jobDir(ctx.job.id), "profiles"),
+        sandbox: d.settings.sandbox, timeoutMs: d.settings.commandTimeoutSeconds * 1000, signal: ctx.signal,
+      }, {
+        git,
+        install: project.commands.install ? async (wt) => exec({
+          kind: "install", command: project.commands.install!, worktree: wt, timeoutMs: d.settings.commandTimeoutSeconds * 1000, signal: ctx.signal,
+          logFile: join(d.dataDir, "logs", "commands", ctx.job.id, `${Date.now()}-visual-install.log`), profileDir: join(jobDir(ctx.job.id), "profiles"),
+          sandbox: { ...d.settings.sandbox, gitCommonDir: await commonDir(wt), loopback: false },
+        }) : undefined,
+      });
+      record(ctx.job.id, "visual.capture", evidence.status === "ok" ? `captured ${evidence.routes.length} route(s), before and after` : evidence.status === "skipped" ? "visual capture did not run" : "visual capture FAILED", evidence.status === "skipped" ? evidence.reason : evidence.failures.map((f) => `${f.side}/${f.phase}: ${f.message}`).join("\n"));
+      if (!slug || evidence.files.length === 0) return { evidence };
+      const branch = evidenceBranch(p.issue.identifier);
+      mkdirSync(dirname(manifestPath(jobDir(ctx.job.id))), { recursive: true });
+      writeFileSync(manifestPath(jobDir(ctx.job.id)), JSON.stringify({ branch, files: evidence.files } satisfies EvidenceManifest));
+      return { evidence, linkBase: `https://github.com/${slug}/blob/${branch}`, branch };
+    } catch (e) {
+      if (e instanceof SandboxUnavailable) throw e; // handled like every other command: the stage stops for a person
+      const message = `visual capture could not run: ${(e as Error).message}`;
+      record(ctx.job.id, "visual.capture", "visual capture FAILED", message);
+      return { evidence: { status: "failed", routes: [], failures: [{ side: "before", phase: "start", message, tail: "" }], files: [] } };
+    }
+  }
 
   const finalValidation: StageHandler = async (ctx) => {
     if (ctx.dryRun) return { kind: "ok", output: { dryRun: true, note: "no implementation exists in a dry run" } };
@@ -509,7 +606,9 @@ export function createImplementationHandlers(d: ImplDeps) {
       findings.splice(0, findings.length, ...t.findings);
       deferred.push(...t.deferred);
       if (findings.length === 0) {
-        const report = buildReport({ key: p.issue.identifier, title: p.issue.title, url: p.issue.url, branch: p.info.branch, base: p.info.base, stat: diff.stat, results, criteria: review.criteria, rejected, remediations: d.db.select().from(decisions).where(and(eq(decisions.jobId, ctx.job.id), eq(decisions.kind, "remediation"))).all().length, commits: await git(p.cwd, ["log", "--format=%h %s", `${p.info.base}..HEAD`]) });
+        let visual: Awaited<ReturnType<typeof visualEvidence>>;
+        try { visual = await visualEvidence(ctx, project, p); } catch (e) { const s = sandboxStop(e); if (s) return s; throw e; }
+        const report = buildReport({ visual, key: p.issue.identifier, title: p.issue.title, url: p.issue.url, branch: p.info.branch, base: p.info.base, stat: diff.stat, results, criteria: review.criteria, rejected, remediations: d.db.select().from(decisions).where(and(eq(decisions.jobId, ctx.job.id), eq(decisions.kind, "remediation"))).all().length, commits: await git(p.cwd, ["log", "--format=%h %s", `${p.info.base}..HEAD`]) });
         const file = join(d.dataDir, "reports", `${ctx.job.id}.md`);
         mkdirSync(dirname(file), { recursive: true });
         writeFileSync(file, report);
@@ -542,6 +641,8 @@ export function createImplementationHandlers(d: ImplDeps) {
 export interface ReportInput {
   key: string; title: string; url: string; branch: string; base: string; stat: string; commits: string; remediations: number; rejected: string[];
   results: CommandResult[]; criteria: { id: string; met: boolean; evidence: string }[];
+  /** Opt-in visual evidence (projects with `visualCapture`); absent leaves the report exactly as it was. */
+  visual?: { evidence: VisualEvidence; linkBase?: string; branch?: string };
 }
 
 /** The evidence a human (or a PR description) needs to trust this change. */
@@ -550,6 +651,7 @@ export function buildReport(r: ReportInput): string {
     `# ${r.key}: ${r.title}`, `Ticket: ${r.url}`, `Branch: \`${r.branch}\` (base \`${r.base}\`), remediation cycles: ${r.remediations}`, "",
     "## Checks (re-run at final validation, sandboxed)", ...r.results.map((x) => `- ${x.ok ? "PASS" : "FAIL"} \`${x.kind}\` (\`${x.command}\`, ${Math.round(x.durationMs / 1000)}s)`), "",
     "## Acceptance criteria", ...r.criteria.map((c) => `- ${c.met ? "MET" : "UNMET"} ${c.id}: ${c.evidence}`), "",
+    ...(r.visual ? visualSection(r.visual.evidence, r.visual) : []), // before the bulk (diff stat, commits): that is what the PR body's length cap cuts first
     "## Changes", "```", r.stat.trim(), "```", "", "## Commits", "```", r.commits.trim(), "```", "",
     ...(r.rejected.length ? ["## Review findings the implementer rejected (with reasons)", ...r.rejected.map((x) => `- ${x}`), ""] : []),
   ].join("\n");

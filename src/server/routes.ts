@@ -9,27 +9,32 @@ import type { FactoryDb } from "../db/client.js";
 import { agentInvocations, artifacts, decisions, jobs, linearOutbox, projects, stageExecutions, worktrees } from "../db/schema.js";
 import * as control from "../core/control.js";
 import type { Engine } from "../core/engine.js";
-import { answerJob, archiveJob, cancelJob, deleteJob, getJob, isAwaitingMerge, JobError, retryJob } from "../core/jobs.js";
+import { answerJob, archiveJob, cancelJob, continueJob, deleteJob, getJob, isAwaitingMerge, isBudgetHold, JobError, retryJob } from "../core/jobs.js";
+import { budgetBaseline, jobUsage, usageReport, usageSince } from "../service/usage.js";
 import { listFeedback, requestChanges } from "../core/feedback.js";
 import { decideRequest, listRequests } from "../core/approvals.js";
 import { confirmGate, returnGate } from "../core/gates.js";
 import { WorktreeError } from "../repo/worktrees.js";
 import type { Scheduler } from "../service/scheduler.js";
 import { cachedSystemInfo, counts, type HealthChecker } from "../service/metrics.js";
+import { modelConfigs, outcomeReport, outcomesCsv, parseOutcomeFilters } from "../service/outcomes.js";
 import { readConversation } from "../agents/transcript.js";
 import { exhaustedLimit, readLimits, usageFile, windowIsCurrent } from "../agents/usage.js";
 import { registerSettingsRoutes } from "./settings-routes.js";
+import { registerPluginRoutes } from "./plugins-routes.js";
 import { onboardingOf, type CheckRecord } from "../repo/readiness.js";
 import { latestPlan } from "../planning/plan.js";
 import type { RepoReport } from "../repo/inspect.js";
 import { registerBoardRoutes } from "./board-routes.js";
 import { registerBitbucketRoutes } from "./bitbucket-routes.js";
+import { registerMcpRoutes } from "./mcp-routes.js";
 import { registerGithubIssuesRoutes } from "./github-issues-routes.js";
 import { registerTrackersRoutes } from "./trackers-routes.js";
 import { registerJiraRoutes } from "./jira-routes.js";
 import { registerProfileRoutes } from "./profile-routes.js";
 import { registerChatRoutes, type ChatRun } from "./chat.js";
 import { injectedLessons, registerLessonsRoutes } from "./lessons-routes.js";
+import { registerNotificationsRoutes } from "./notifications-routes.js";
 
 export interface ApiDeps {
   db: FactoryDb;
@@ -44,10 +49,13 @@ export interface ApiDeps {
   /** Settings UI + setup wizard. Absent in tests that do not exercise them. */
   profiles?: import("./profile-routes.js").ProfileDeps;
   bitbucket?: Omit<import("./bitbucket-routes.js").BitbucketRouteDeps, "config">;
+  mcp?: Omit<import("./mcp-routes.js").McpRouteDeps, "config">;
   jira?: Omit<import("./jira-routes.js").JiraRouteDeps, "db" | "config">;
   githubIssues?: { gh?: import("../github/client.js").GhExec };
   updates?: { status(): Promise<import("../service/versions.js").UpdateStatus>; refresh(): Promise<import("../service/versions.js").UpdateStatus> };
   settings?: Omit<import("./settings-routes.js").SettingsDeps, "db" | "config">;
+  /** The plugin registry: lists provider plugins and validates their instances. Absent in tests that do not exercise it. */
+  plugins?: import("../plugins/registry.js").PluginRegistry;
   /** Runs one read-only assistant turn for the job chat. Absent: the chat endpoint answers 503. */
   chat?: { run: ChatRun };
   /** Begins a graceful shutdown of this service (how `software-factory shutdown` stops it without signalling a pid). */
@@ -105,7 +113,25 @@ export function registerApiRoutes(app: FastifyInstance, d: ApiDeps, requireToken
   const { db } = d;
   const actor = "dashboard";
   /** A job that is in (or was held at) a Spec Kit stage is a Spec Kit job whatever the profile says now; otherwise the profile's current mode. */
-  const jobRow = (j: typeof jobs.$inferSelect) => baseJobRow(j, /^SPECIFICATION_/.test(j.stage) || /^SPECIFICATION_/.test(j.heldFromStage ?? "") ? "speckit" : d.config?.factory.workflow.planning_mode ?? "speckit");
+  /**
+   * Whether a job is paused on the subscription's plan limit (not failed): the gate is closed and the job is waiting to start, or its last
+   * run was refused and the recorded reset time is still ahead. Only labelling: it changes no retry or failure accounting.
+   */
+  const pauseOf = (j: typeof jobs.$inferSelect): { reason: "plan_limit"; resetsAt: number | null; window: string | null } | null => {
+    if ((j.status !== "queued" && j.status !== "waiting") || ["BLOCKED", "FAILED", "CANCELLED", "PAUSED", "NEEDS_ATTENTION", "AWAITING_CONFIRMATION", "COMPLETED"].includes(j.stage)) return null;
+    const now = Date.now();
+    const gate = d.dataDir ? exhaustedLimit(readLimits(usageFile(d.dataDir)), now) : null;
+    if (gate) return { reason: "plan_limit", resetsAt: gate.resetsAt, window: gate.window };
+    const last = db.select().from(decisions).where(and(eq(decisions.jobId, j.id), eq(decisions.kind, "rate_limit.pause"))).orderBy(desc(decisions.id)).get();
+    if (!last) return null;
+    let info: { resetsAt?: number | null; window?: string | null } = {};
+    try { info = JSON.parse(last.rationale ?? "{}") as typeof info; } catch { /* keep defaults */ }
+    const resetsAt = typeof info.resetsAt === "number" ? info.resetsAt : null;
+    if (resetsAt !== null ? resetsAt <= now : !(j.notBefore && j.notBefore.getTime() > now)) return null;
+    return { reason: "plan_limit", resetsAt, window: info.window ?? null };
+  };
+  const jobRow = (j: typeof jobs.$inferSelect) => ({ ...baseJobRow(j, /^SPECIFICATION_/.test(j.stage) || /^SPECIFICATION_/.test(j.heldFromStage ?? "") ? "speckit" : d.config?.factory.workflow.planning_mode ?? "speckit"), pause: pauseOf(j), budgetHold: isBudgetHold(j) });
+  const limitsOf = (j: typeof jobs.$inferSelect) => d.engine?.jobLimits(j) ?? (d.config ? { ...(d.config.factory.maxJobSeconds !== undefined ? { maxJobSeconds: d.config.factory.maxJobSeconds } : {}), ...(d.config.factory.maxJobTokens !== undefined ? { maxJobTokens: d.config.factory.maxJobTokens } : {}) } : {});
   const systemInfo = cachedSystemInfo(); // polled every few seconds: do not spawn memory_pressure on every request
 
   /** Latest Claude plan-limit reading (from Claude Code's own stream) and the list-price estimate of recent runs. Never a charge: subscription auth is not billed per token. */
@@ -124,6 +150,19 @@ export function registerApiRoutes(app: FastifyInstance, d: ApiDeps, requireToken
       estimatedListCostUsd: { last24h: Math.round(day * 100) / 100, last7d: Math.round(week * 100) / 100 },
     };
   };
+
+  /** Outcome metrics (merge rate, time-to-PR, fix cycles, human edits, failure reasons) by project and model config. Filters: project, modelConfig, from, to (on job creation). */
+  type OutcomeQuery = { project?: string; modelConfig?: string; from?: string; to?: string };
+  app.get<{ Querystring: OutcomeQuery }>("/api/metrics", async (req, reply) => {
+    const f = parseOutcomeFilters(req.query);
+    if (!f.ok) return reply.code(400).send({ error: f.error });
+    return { ...outcomeReport(db, f.filters), projects: db.select({ id: projects.id }).from(projects).all().map((p) => p.id).sort(), modelConfigs: modelConfigs(db) };
+  });
+  app.get<{ Querystring: OutcomeQuery }>("/api/metrics.csv", async (req, reply) => {
+    const f = parseOutcomeFilters(req.query);
+    if (!f.ok) return reply.code(400).send({ error: f.error });
+    return reply.header("Content-Type", "text/csv; charset=utf-8").header("Content-Disposition", `attachment; filename="factory-metrics-${new Date().toISOString().slice(0, 10)}.csv"`).send(outcomesCsv(outcomeReport(db, f.filters)));
+  });
 
   app.get("/api/overview", async () => {
     const all = db.select().from(jobs).where(isNull(jobs.archivedAt)).orderBy(desc(jobs.updatedAt)).limit(300).all();
@@ -177,6 +216,10 @@ export function registerApiRoutes(app: FastifyInstance, d: ApiDeps, requireToken
       job: jobRow(job),
       remediationCap: d.engine?.remediationCap(job) ?? d.config?.projects.projects.find((p) => p.id === job.projectId)?.overrides?.maxRemediationAttempts ?? d.config?.factory.maxRemediationAttempts ?? 3,
       stageOrder: STAGES,
+      /** Tokens, wall-clock and agent runs, per stage execution and per run. Cost is a list-price estimate, not a charge. */
+      usage: jobUsage(db, id),
+      /** The per-job limits in force and what has been used since the job was created or last continued. */
+      budget: { limits: limitsOf(job), used: usageSince(db, id, budgetBaseline(db, job)) },
       executions: execs
         .map((e) => ({ id: e.id, stage: e.stage, attempt: e.attempt, outcome: e.outcome, error: clip(e.error), output: clip(e.outputJson, 1500), startedAt: ms(e.startedAt), finishedAt: ms(e.finishedAt) })),
       decisions: db.select().from(decisions).where(eq(decisions.jobId, id)).orderBy(asc(decisions.id)).all()
@@ -336,13 +379,28 @@ export function registerApiRoutes(app: FastifyInstance, d: ApiDeps, requireToken
     try { return { ok: true, job: jobRow(retryJob(db, req.params.id, actor)) }; }
     catch (e) { return reply.code(409).send({ error: e instanceof JobError ? e.message : "failed" }); }
   });
+  app.post<{ Params: { id: string } }>("/api/jobs/:id/continue", { preHandler: requireToken }, async (req, reply) => {
+    try { return { ok: true, job: jobRow(continueJob(db, req.params.id, actor)) }; }
+    catch (e) { return reply.code(409).send({ error: e instanceof JobError ? e.message : "failed" }); }
+  });
+
+  /** Usage totals by job, project and model for agent runs started in [from, to) (epoch ms or ISO dates; default the last 7 days). Estimated list cost is not a charge. */
+  app.get<{ Querystring: { from?: string; to?: string } }>("/api/usage", async (req, reply) => {
+    const t = (v: string | undefined, dflt: number) => { if (v === undefined || v === "") return dflt; const n = /^\d+$/.test(v) ? Number(v) : Date.parse(v); return n; };
+    const to = t(req.query.to, Date.now()), from = t(req.query.from, to - 7 * 86_400_000);
+    if (!Number.isFinite(from) || !Number.isFinite(to) || from > to) return reply.code(400).send({ error: "from and to must be dates (ISO or epoch ms), with from <= to" });
+    return usageReport(db, new Date(from), new Date(to));
+  });
   if (d.settings && d.config) registerBoardRoutes(app, { db, config: d.config, linear: d.settings.linear }, requireToken);
   if (d.bitbucket && d.config) registerBitbucketRoutes(app, { ...d.bitbucket, config: d.config }, requireToken);
+  if (d.mcp && d.config) registerMcpRoutes(app, { ...d.mcp, config: d.config }, requireToken);
   if (d.config) registerTrackersRoutes(app, { db, config: d.config }, requireToken);
   if (d.config) registerGithubIssuesRoutes(app, { config: d.config, gh: d.githubIssues?.gh }, requireToken);
   if (d.jira && d.config) registerJiraRoutes(app, { ...d.jira, db, config: d.config }, requireToken);
   if (d.profiles) registerProfileRoutes(app, d.profiles, requireToken);
   registerChatRoutes(app, { db, dataDir: d.dataDir, chat: d.chat }, requireToken);
   registerLessonsRoutes(app, { db }, requireToken);
+  registerNotificationsRoutes(app, { db }, requireToken);
   if (d.settings && d.config) registerSettingsRoutes(app, { ...d.settings, db, config: d.config }, requireToken);
+  if (d.plugins && d.config) registerPluginRoutes(app, { config: d.config, registry: d.plugins }, requireToken);
 }

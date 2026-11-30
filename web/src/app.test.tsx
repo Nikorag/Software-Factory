@@ -118,7 +118,7 @@ describe("job page layout follows the screen", () => {
       routes = { "/api/overview": overview(), "/api/jobs/j1": detail(job(), [exec("AUTOMATED_TESTING", "succeeded", 1)]) };
       app("/jobs/j1");
       const list = await screen.findByRole("tablist", { name: "Job sections" });
-      expect(within(list).getAllByRole("tab").map((t) => t.textContent)).toEqual(["Overview", "Stage history1", "Agent runs", "Decisions", "Ask Claude", "Files"]);
+      expect(within(list).getAllByRole("tab").map((t) => t.textContent)).toEqual(["Overview", "Stage history1", "Agent runs", "Usage", "Decisions", "Ask Claude", "Files"]);
       expect(within(list).getByRole("tab", { name: "Overview" })).toHaveAttribute("aria-selected", "true");
       expect(screen.getByRole("region", { name: "Pipeline" })).toBeInTheDocument();
       const agents = within(list).getByRole("tab", { name: "Agent runs" });
@@ -587,6 +587,57 @@ describe("settings and setup", () => {
     await userEvent.click(within(screen.getByRole("group", { name: "Independent review model presets" })).getByRole("button", { name: "default" }));
     expect(await screen.findByText(/partly marking its own work/)).toBeInTheDocument();
   });
+  const pluginView = {
+    plugins: [
+      { id: "claude-code", name: "Claude Code", version: "1.0.0", engineApi: { min: 1, max: 1 }, capabilities: { kind: "cli", tools: true, writesWorktree: true, structuredOutput: true, streaming: false, listsModels: false, readOnly: true, usesApiKey: false }, modelPresets: ["default", "haiku", "sonnet", "opus"], state: "available", builtin: true },
+      { id: "openai-compatible", name: "OpenAI-compatible server", version: "1.0.0", engineApi: { min: 1, max: 1 }, capabilities: { kind: "api", tools: false, writesWorktree: false, structuredOutput: true, streaming: false, listsModels: true, readOnly: true, usesApiKey: true }, modelPresets: [], state: "available", builtin: true },
+      { id: "openai", name: "OpenAI API", version: "1.0.0", engineApi: { min: 1, max: 1 }, capabilities: { kind: "api", tools: false, writesWorktree: false, structuredOutput: true, streaming: false, listsModels: true, readOnly: true, usesApiKey: true }, modelPresets: [], state: "available", builtin: true },
+      { id: "future", name: "Future", version: "9.0.0", engineApi: { min: 5, max: 6 }, capabilities: { kind: "cli", tools: true, writesWorktree: true, structuredOutput: false, streaming: false, listsModels: false, readOnly: true, usesApiKey: false }, modelPresets: [], state: "incompatible", reason: "plugin \"future\" 9.0.0 needs engine API 5-6; this factory provides 1", builtin: false },
+    ],
+    instances: [
+      { id: "claude-code", plugin: "claude-code", settings: {}, builtin: true, valid: true, usedBy: ["implementation"] },
+      { id: "local", plugin: "openai-compatible", settings: { baseUrl: "http://127.0.0.1:1234/v1" }, builtin: true, valid: true, usedBy: [] },
+      { id: "gpt", plugin: "openai", settings: { apiKeyEnv: "OPENAI_API_KEY" }, builtin: false, valid: false, error: "plugin instance \"gpt\" (openai) has invalid settings: baseUrl: bad", usedBy: [] },
+    ],
+  };
+  it("offers a plugin picker instead of 'Local model', only where the step can use it, and only the fields that plugin supports", async () => {
+    routes = { "/api/overview": overview(), "/api/projects": { projects: [] }, "/api/setup": setupInfo, "/api/setup/linear": { teams: [] }, "/api/plugins": pluginView,
+      "/api/settings/global": { ...globalSettings, routes: { ...globalSettings.routes, classification: { plugin: "local", model: "qwen" } } } };
+    app("/settings");
+    await userEvent.click(await screen.findByRole("tab", { name: "Workflow" }));
+    expect(await screen.findByLabelText("Triage plugin")).toBeInTheDocument();       // a read-only step: every capable instance is offered
+    await waitFor(() => expect(screen.queryByLabelText("Implementation plugin")).toBeNull()); // needs tools: only Claude Code qualifies, so no choice to make
+    expect(screen.queryByText("Local model")).toBeNull();
+    expect(screen.getByLabelText("Triage model")).toHaveValue("qwen");
+    expect(screen.queryByRole("group", { name: "Triage model presets" })).toBeNull(); // an OpenAI-style server has no presets, just a model id
+    expect(screen.getByRole("group", { name: "Implementation model presets" })).toBeInTheDocument(); // Claude Code does
+    expect(screen.queryByLabelText("Triage base URL")).toBeNull();                    // endpoints belong to the instance, not the step
+  });
+  it("lists plugins with capabilities and state, validates an instance without a model call, and shows what is misconfigured", async () => {
+    routes = { "/api/overview": overview(), "/api/projects": { projects: [] }, "/api/setup": setupInfo, "/api/setup/linear": { teams: [] }, "/api/plugins": pluginView,
+      "/api/plugins/validate": { ok: true, detail: "reachable; 2 model(s) listed", models: ["a", "b"] } };
+    app("/settings?tab=plugins");
+    const claude = await screen.findByLabelText("Plugin Claude Code");
+    expect(claude).toHaveTextContent("file & shell tools");
+    expect(claude).toHaveTextContent("runs a local CLI");
+    expect(screen.getByLabelText("Plugin OpenAI API")).toHaveTextContent("calls an API");
+    expect(screen.getByLabelText("Plugin Future")).toHaveTextContent("needs engine API 5-6");
+    expect(screen.getByLabelText("Instance gpt")).toHaveTextContent("misconfigured");
+    expect(screen.getByLabelText("Instance gpt")).toHaveTextContent("invalid settings");
+    await userEvent.click(within(screen.getByLabelText("Instance local")).getByRole("button", { name: "Validate" }));
+    expect(await screen.findByText(/OK: reachable; 2 model\(s\) listed/)).toBeInTheDocument();
+    const post = calls.find((c) => c.method === "POST" && c.url === "/api/plugins/validate")!;
+    expect(JSON.parse(post.body!)).toEqual({ instance: "local" });
+    // the add form only asks for what an API plugin supports, and only ever for the NAME of the key variable
+    expect(screen.getByLabelText("Base URL")).toBeInTheDocument();
+    expect(screen.getByLabelText("API key variable")).toBeInTheDocument();
+    await userEvent.type(screen.getByLabelText("Instance name"), "my-openai");
+    await userEvent.type(screen.getByLabelText("API key variable"), "MY_KEY");
+    routes["/api/plugins/instances"] = { ok: true };
+    await userEvent.click(screen.getByRole("button", { name: "Add instance" }));
+    await waitFor(() => expect(calls.find((c) => c.method === "PUT" && c.url === "/api/plugins/instances")).toBeTruthy());
+    expect(JSON.parse(calls.find((c) => c.method === "PUT")!.body!)).toEqual({ instances: { gpt: { plugin: "openai", settings: { apiKeyEnv: "OPENAI_API_KEY" } }, "my-openai": { plugin: "openai", settings: { apiKeyEnv: "MY_KEY" } } } });
+  });
   it("a project can override a setting, and one it leaves alone is not sent", async () => {
     routes = { "/api/overview": overview(), "/api/projects": { projects: [proj] }, "/api/setup": setupInfo, "/api/setup/linear": { teams: [] }, "/api/settings/global": globalSettings, "/api/settings/projects/my-app": { ok: true } };
     app("/settings");
@@ -599,6 +650,37 @@ describe("settings and setup", () => {
     await waitFor(() => expect(calls.find((c) => c.method === "PUT")).toBeTruthy());
     const sent = JSON.parse(calls.find((c) => c.method === "PUT")!.body!);
     expect(sent.overrides).toEqual({ maxRemediationAttempts: 1, models: { implementation: { provider: "anthropic", model: "opus" } } }); // concurrency + other models: follow global
+  });
+  describe("a project's MCP servers", () => {
+    const mcp = { servers: [{ name: "github" }, { name: "docs" }], defaultServers: ["docs"] };
+    const open = async (overrides?: { mcpServers: string[] }) => {
+      routes = { "/api/overview": overview(), "/api/projects": { projects: [{ ...proj, overrides: overrides ?? null }] }, "/api/setup": setupInfo, "/api/setup/linear": { teams: [] }, "/api/settings/global": globalSettings, "/api/mcp/servers": mcp, "/api/settings/projects/my-app": { ok: true } };
+      app("/settings");
+      await screen.findByLabelText("follow the profile default MCP servers");
+    };
+    const saved = async () => {
+      await userEvent.click(screen.getByRole("button", { name: "Save changes" }));
+      await waitFor(() => expect(calls.find((c) => c.method === "PUT")).toBeTruthy());
+      return JSON.parse(calls.find((c) => c.method === "PUT")!.body!).overrides as Record<string, unknown>;
+    };
+    it("keeps an existing selection when another field is saved", async () => {
+      await open({ mcpServers: ["github"] });
+      expect(screen.getByLabelText("MCP server github")).toBeChecked();
+      await userEvent.type(screen.getByLabelText("Implementation passes"), "5");
+      expect(await saved()).toMatchObject({ maxImplementationPasses: 5, mcpServers: ["github"] });
+    });
+    it("sends [] when follow is unticked and nothing is chosen", async () => {
+      await open();
+      await screen.findByText(/Gets: docs/); // the server list has loaded, so unticking starts from the default
+      await userEvent.click(screen.getByLabelText("follow the profile default MCP servers"));
+      await userEvent.click(await screen.findByLabelText("MCP server docs")); // unticking starts from the default (docs): untick it
+      expect((await saved()).mcpServers).toEqual([]);
+    });
+    it("leaves the key out when follow is ticked", async () => {
+      await open({ mcpServers: ["github"] });
+      await userEvent.click(screen.getByLabelText("follow the profile default MCP servers"));
+      expect(await saved()).not.toHaveProperty("mcpServers");
+    });
   });
   it("shows an agent run's conversation: prompt, messages, tool calls with their results, and the outcome", async () => {
     const run = { id: 7, stageExecutionId: null, agent: "anthropic/implementer", model: "claude-opus-5-5", exitCode: 0, durationMs: 5000, finished: true, usage: null, hasLog: true, at: 1 };
